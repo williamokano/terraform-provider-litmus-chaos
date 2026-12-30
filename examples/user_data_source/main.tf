@@ -12,9 +12,9 @@ provider "litmus-chaos" {
 
 }
 
-# Create a new project
+# Look up a user
 data "litmus-chaos_user" "user_foo" {
-  username = "william.okano@deliveryhero.com"
+  username = "jane.doe"
 }
 
 output "user_foo_id" {

@@ -1,64 +1,100 @@
-# Terraform Provider Scaffolding (Terraform Plugin Framework)
+# Terraform Provider for Litmus Chaos
 
-_This template repository is built on the [Terraform Plugin Framework](https://github.com/hashicorp/terraform-plugin-framework). The template repository built on the [Terraform Plugin SDK](https://github.com/hashicorp/terraform-plugin-sdk) can be found at [terraform-provider-scaffolding](https://github.com/hashicorp/terraform-provider-scaffolding). See [Which SDK Should I Use?](https://developer.hashicorp.com/terraform/plugin/framework-benefits) in the Terraform documentation for additional information._
+Manage [Litmus](https://litmuschaos.io) projects as code. Litmus is an open-source
+chaos engineering platform for Kubernetes; this provider talks to its control plane,
+so projects can be created, renamed, and imported alongside the rest of your
+infrastructure.
 
-This repository is a *template* for a [Terraform](https://www.terraform.io) provider. It is intended as a starting point for creating Terraform providers, containing:
+Published on the [Terraform Registry](https://registry.terraform.io/providers/williamokano/litmus-chaos/latest).
 
-- A resource and a data source (`internal/provider/`),
-- Examples (`examples/`) and generated documentation (`docs/`),
-- Miscellaneous meta files.
+## What it supports
 
-These files contain boilerplate code that you will need to edit to create your own Terraform provider. Tutorials for creating Terraform providers can be found on the [HashiCorp Developer](https://developer.hashicorp.com/terraform/tutorials/providers-plugin-framework) platform. _Terraform Plugin Framework specific guides are titled accordingly._
+| Type        | Name                   | What it does                                       |
+|-------------|------------------------|----------------------------------------------------|
+| Resource    | `litmus-chaos_project` | Create, rename, and import projects                |
+| Data source | `litmus-chaos_user`    | Look up a user's ID, name, email, and role by username |
 
-Please see the [GitHub template repository documentation](https://help.github.com/en/github/creating-cloning-and-archiving-repositories/creating-a-repository-from-a-template) for how to create a new repository from this template on GitHub.
+Environments and chaos experiments are not supported yet.
 
-Once you've written your provider, you'll want to [publish it on the Terraform Registry](https://developer.hashicorp.com/terraform/registry/providers/publishing) so that others can use it.
+> **Destroying a project does not delete it.** The provider does not implement project
+> deletion, so `terraform destroy` only removes the project from the Terraform
+> state. It stays in Litmus.
 
-## Requirements
+## Usage
 
-- [Terraform](https://developer.hashicorp.com/terraform/downloads) >= 1.0
-- [Go](https://golang.org/doc/install) >= 1.20
+```terraform
+terraform {
+  required_providers {
+    litmus-chaos = {
+      source  = "williamokano/litmus-chaos"
+      version = "~> 0.2"
+    }
+  }
+}
 
-## Building The Provider
+provider "litmus-chaos" {
+  host = "https://litmus.example.com"
+  # The token is read from LITMUS_CHAOS_TOKEN
+}
 
-1. Clone the repository
-1. Enter the repository directory
-1. Build the provider using the Go `install` command:
+resource "litmus-chaos_project" "payments" {
+  name = "Payments"
+}
 
-```shell
-go install
+data "litmus-chaos_user" "jane" {
+  username = "jane.doe"
+}
+
+output "jane_role" {
+  value = data.litmus-chaos_user.jane.role
+}
 ```
 
-## Adding Dependencies
-
-This provider uses [Go modules](https://github.com/golang/go/wiki/Modules).
-Please see the Go documentation for the most up to date information about using Go modules.
-
-To add a new dependency `github.com/author/dependency` to your Terraform provider:
+Import an existing project by its ID:
 
 ```shell
-go get github.com/author/dependency
-go mod tidy
+terraform import litmus-chaos_project.payments "96fc3e7d-33ad-4891-8be2-ae4a30ba76cf"
 ```
 
-Then commit the changes to `go.mod` and `go.sum`.
+## Configuration
 
-## Using the provider
+Every setting can come from the provider block or from an environment variable. The
+provider block wins when both are set.
 
-Fill this in for each provider
+| Argument   | Environment variable    | Notes                                        |
+|------------|-------------------------|----------------------------------------------|
+| `host`     | `LITMUS_CHAOS_HOST`     | URL of the Litmus control plane. Required    |
+| `token`    | `LITMUS_CHAOS_TOKEN`    | API token. Recommended                       |
+| `username` | `LITMUS_CHAOS_USERNAME` | Needed with `password` when there is no token |
+| `password` | `LITMUS_CHAOS_PASSWORD` | Needed with `username` when there is no token |
 
-## Developing the Provider
+Keep credentials out of your `.tf` files and prefer a token over a username and password.
 
-If you wish to work on the provider, you'll first need [Go](http://www.golang.org) installed on your machine (see [Requirements](#requirements) above).
+Full reference: [`docs/`](docs/index.md). More examples: [`examples/`](examples).
 
-To compile the provider, run `go install`. This will build the provider and put the provider binary in the `$GOPATH/bin` directory.
+## How it is built
 
-To generate or update documentation, run `go generate`.
+The provider uses HashiCorp's
+[Terraform Plugin Framework](https://github.com/hashicorp/terraform-plugin-framework).
+The API calls live in a separate Go library,
+[litmus-chaos-thin-client](https://github.com/williamokano/litmus-chaos-thin-client),
+which can be used without Terraform.
 
-In order to run the full suite of Acceptance tests, run `make testacc`.
+## Development
 
-*Note:* Acceptance tests create real resources, and often cost money to run.
+You need [Go](https://go.dev/doc/install) 1.21.3 or later and
+[Terraform](https://developer.hashicorp.com/terraform/install).
 
 ```shell
-make testacc
+go build ./...      # build
+go generate ./...   # format the examples and regenerate docs/
+make testacc        # acceptance tests
 ```
+
+The acceptance tests create real projects. They expect a Litmus control plane at
+`http://localhost:1337` and a valid token, both set in
+`internal/provider/provider_test.go`. They do not run in CI yet.
+
+## License
+
+[MPL-2.0](LICENSE)
