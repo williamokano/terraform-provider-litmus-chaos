@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -23,6 +24,10 @@ var (
 	_ resource.ResourceWithConfigure   = &projectMemberResource{}
 	_ resource.ResourceWithImportState = &projectMemberResource{}
 )
+
+// inviting makes the check for an invitation and sending it a single step, because Terraform
+// creates resources in parallel, and two of them may be for the same user.
+var inviting sync.Mutex
 
 type projectMemberResource struct {
 	client *litmus.Client
@@ -95,6 +100,8 @@ func (r *projectMemberResource) Create(ctx context.Context, req resource.CreateR
 	projectID, userID := plan.ProjectID.ValueString(), plan.UserID.ValueString()
 	// Inviting again someone who did not accept yet succeeds, and would take over an
 	// invitation that something else manages.
+	inviting.Lock()
+	defer inviting.Unlock()
 	member, err := r.find(ctx, plan)
 	if err != nil {
 		resp.Diagnostics.AddError(summary, "Could not check whether the user is already a member: "+explain(err))

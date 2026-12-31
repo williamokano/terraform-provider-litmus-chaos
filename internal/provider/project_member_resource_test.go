@@ -8,7 +8,10 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -329,6 +332,46 @@ func TestInviteMember(t *testing.T) {
 				t.Error("took over the invitation")
 			}
 		})
+	}
+}
+
+// Terraform creates resources in parallel, each with its own projectMemberResource.
+func TestInviteSameUserTwice(t *testing.T) {
+	var invitations atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body := `{"data":[]}`
+		if invitations.Load() > 0 {
+			body = `{"data":[{"userID":"user","role":"Viewer","invitation":"Pending"}]}`
+		}
+		time.Sleep(20 * time.Millisecond) // so that both would check before either invites
+		if req.URL.Path == "/auth/send_invitation" {
+			invitations.Add(1)
+		}
+		_, _ = w.Write([]byte(body))
+	}))
+	defer server.Close()
+	client, err := litmus.New(t.Context(), server.URL, litmus.Credentials{Token: "token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var failed atomic.Int32
+	var group sync.WaitGroup
+	for range 2 {
+		r := &projectMemberResource{client: client}
+		state := projectMemberState(t, r)
+		plan := tfsdk.Plan(state)
+		state.RemoveResource(t.Context())
+		group.Go(func() {
+			resp := fwresource.CreateResponse{State: state}
+			r.Create(t.Context(), fwresource.CreateRequest{Plan: plan}, &resp)
+			if resp.Diagnostics.HasError() {
+				failed.Add(1)
+			}
+		})
+	}
+	group.Wait()
+	if invitations.Load() != 1 || failed.Load() != 1 {
+		t.Errorf("%d invitations and %d errors, want one of each", invitations.Load(), failed.Load())
 	}
 }
 
