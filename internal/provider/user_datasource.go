@@ -7,7 +7,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/williamokano/litmus-chaos-thin-client/pkg/client"
+	litmus "github.com/williamokano/litmus-chaos-thin-client"
 )
 
 var (
@@ -24,7 +24,7 @@ type userDataSourceModel struct {
 }
 
 type userDataSource struct {
-	client *client.LitmusClient
+	client *litmus.Client
 }
 
 func NewUserDataSource() datasource.DataSource {
@@ -36,12 +36,12 @@ func (d *userDataSource) Configure(ctx context.Context, req datasource.Configure
 		return
 	}
 
-	litmusClient, ok := req.ProviderData.(*client.LitmusClient)
+	litmusClient, ok := req.ProviderData.(*litmus.Client)
 
 	if !ok {
 		resp.Diagnostics.AddError(
 			"Unexpected Data Source Configure Type",
-			fmt.Sprintf("Expected *litmus.LitmusClient, got: %T. Please report this issue to the provider developers.", req.ProviderData),
+			fmt.Sprintf("Expected *litmus.Client, got: %T. Please report this issue to the provider developers.", req.ProviderData),
 		)
 
 		return
@@ -56,25 +56,26 @@ func (d *userDataSource) Metadata(ctx context.Context, req datasource.MetadataRe
 
 func (d *userDataSource) Schema(ctx context.Context, req datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
+		Description: "Looks up a user by username. Admins can look up anyone; other users, only themselves.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
-				Description: "User ID",
+				Description: "ID of the user.",
 				Computed:    true,
 			},
 			"username": schema.StringAttribute{
-				Description: "User username",
+				Description: "Username to look up.",
 				Required:    true,
 			},
 			"email": schema.StringAttribute{
-				Description: "User email",
+				Description: "Email of the user. Null when the user has none.",
 				Computed:    true,
 			},
 			"name": schema.StringAttribute{
-				Description: "User name",
+				Description: "Display name of the user.",
 				Computed:    true,
 			},
 			"role": schema.StringAttribute{
-				Description: "User role",
+				Description: "Role of the user in the control plane: `admin` or `user`.",
 				Computed:    true,
 			},
 		},
@@ -89,7 +90,7 @@ func (d *userDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 		return
 	}
 
-	user, err := d.client.FindUserByUsername(state.Username.ValueString())
+	user, err := d.client.FindUserByUsername(ctx, state.Username.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddError(
 			"Error reading Litmus Chaos User",
@@ -102,17 +103,9 @@ func (d *userDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 	state.Name = types.StringValue(user.Name)
 	state.Role = types.StringValue(string(user.Role))
 
-	if user.Name != "" {
-		state.Name = types.StringValue(user.Name)
-	}
-
 	if user.Email != "" {
 		state.Email = types.StringValue(user.Email)
 	}
 
-	diags = resp.State.Set(ctx, state)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
 }

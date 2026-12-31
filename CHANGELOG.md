@@ -1,3 +1,3 @@
-## 0.1.0 (Unreleased)
+# Changelog
 
-FEATURES:
+See the [releases](https://github.com/williamokano/terraform-provider-litmus-chaos/releases).

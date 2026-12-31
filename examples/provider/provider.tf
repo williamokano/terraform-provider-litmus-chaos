@@ -1,14 +1,14 @@
-# Configuration-based authentication
+# Prefer an API token. Without the argument, it is read from LITMUS_CHAOS_TOKEN.
 provider "litmus-chaos" {
-  host  = "https://litmus-chaos.control.plane.url"
-  token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ0ZXh0Ijoibm90aGluZyB0byBzZWUgaGVyZSJ9.SRUjK3EShU1vwJ3kokJEez25GmmzuU1-NF2iMDXBh8c"
+  host  = "https://litmus.example.com"
+  token = var.litmus_token
 }
 
-# Configuration example based on username and password
-# never use admin user for automation, always prefer token
+# A username and password also work, but only without a token, not even in
+# LITMUS_CHAOS_TOKEN. Avoid the admin user for automation.
 provider "litmus-chaos" {
-  host     = "https://litmus-chaos.control.plane.url"
-  username = "admin"
-  password = "litmus"
-  alias    = "litmus-user-pass"
+  alias    = "user_pass"
+  host     = "https://litmus.example.com"
+  username = var.litmus_username
+  password = var.litmus_password
 }

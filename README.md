@@ -11,14 +11,24 @@ Published on the [Terraform Registry](https://registry.terraform.io/providers/wi
 
 | Type        | Name                   | What it does                                       |
 |-------------|------------------------|----------------------------------------------------|
-| Resource    | `litmus-chaos_project` | Create, rename, and import projects                |
+| Resource    | `litmus-chaos_project` | Create, rename, import, and delete projects        |
 | Data source | `litmus-chaos_user`    | Look up a user's ID, name, email, and role by username |
 
 Environments and chaos experiments are not supported yet.
 
-> **Destroying a project does not delete it.** The provider does not implement project
-> deletion, so `terraform destroy` only removes the project from the Terraform
-> state. It stays in Litmus.
+It is tested with Litmus 3.33.0. Versions 0.2.0 and older cannot manage projects on
+Litmus 3.
+
+> **Destroying a project deletes it from Litmus**, for good, since version 0.3.0. Older
+> versions only removed it from the Terraform state. It needs Litmus 3.10.0 or later. To
+> keep a project, use `terraform state rm` instead. Litmus leaves the environments of a
+> deleted project behind, so delete them first. Only owners of a project can delete it.
+
+A project deleted outside Terraform is created again. One that the account can no longer
+access stays in the state, with an error.
+
+Since version 0.3.0 there are no builds for 32-bit Windows on ARM, which Go no longer
+supports.
 
 ## Usage
 
@@ -27,7 +37,7 @@ terraform {
   required_providers {
     litmus-chaos = {
       source  = "williamokano/litmus-chaos"
-      version = "~> 0.2"
+      version = "~> 0.3"
     }
   }
 }
@@ -58,8 +68,11 @@ terraform import litmus-chaos_project.payments "96fc3e7d-33ad-4891-8be2-ae4a30ba
 
 ## Configuration
 
-Every setting can come from the provider block or from an environment variable. The
-provider block wins when both are set.
+Every setting can come from the provider block or from an environment variable. For each
+setting, the provider block wins. A token from either place wins over a username and
+password; set `token = ""` to ignore `LITMUS_CHAOS_TOKEN`.
+
+The account must have changed its initial password, or Litmus refuses to create projects.
 
 | Argument   | Environment variable    | Notes                                        |
 |------------|-------------------------|----------------------------------------------|
@@ -82,18 +95,27 @@ which can be used without Terraform.
 
 ## Development
 
-You need [Go](https://go.dev/doc/install) 1.21.3 or later and
-[Terraform](https://developer.hashicorp.com/terraform/install).
+You need [Go](https://go.dev/doc/install) 1.27 or later,
+[Terraform](https://developer.hashicorp.com/terraform/install), and Docker for the
+acceptance tests.
 
 ```shell
-go build ./...      # build
-go generate ./...   # format the examples and regenerate docs/
-make testacc        # acceptance tests
+make build     # build
+make generate  # format the examples and regenerate docs/
+make lint      # golangci-lint
+make test      # unit tests
+make up        # local Litmus on http://localhost:1337
+make testacc   # every test, against that Litmus
+make down      # stop it and delete its data
 ```
 
-The acceptance tests create real projects. They expect a Litmus control plane at
-`http://localhost:1337` and a valid token, both set in
-`internal/provider/provider_test.go`. They do not run in CI yet.
+The tests ignore the `LITMUS_CHAOS_*` variables, so they cannot reach a real Litmus by
+accident. To use another one, set `LITMUS_TEST_HOST`, `LITMUS_TEST_USERNAME` and
+`LITMUS_TEST_PASSWORD`, with an admin who has already changed the initial password. The
+tests create users, which Litmus can only deactivate afterwards.
+
+Releases are cut by running the *Release* workflow, which picks the version from the
+commit messages.
 
 ## License
 

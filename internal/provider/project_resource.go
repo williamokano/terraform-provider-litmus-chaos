@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -10,8 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/hashicorp/terraform-plugin-log/tflog"
-	litmus "github.com/williamokano/litmus-chaos-thin-client/pkg/client"
+	litmus "github.com/williamokano/litmus-chaos-thin-client"
 )
 
 // Ensure the implementation satisfies the expected interfaces.
@@ -23,7 +23,7 @@ var (
 
 // projectResource is the resource implementation.
 type projectResource struct {
-	client *litmus.LitmusClient
+	client *litmus.Client
 }
 
 type projectResourceModel struct {
@@ -42,12 +42,12 @@ func (r *projectResource) Configure(_ context.Context, req resource.ConfigureReq
 		return
 	}
 
-	client, ok := req.ProviderData.(*litmus.LitmusClient)
+	client, ok := req.ProviderData.(*litmus.Client)
 
 	if !ok {
 		resp.Diagnostics.AddError(
-			"Unexpected Data Source Configure Type",
-			fmt.Sprintf("Expected *litmus.LitmusClient, got: %T. Please report this issue to the provider developers.", req.ProviderData),
+			"Unexpected Resource Configure Type",
+			fmt.Sprintf("Expected *litmus.Client, got: %T. Please report this issue to the provider developers.", req.ProviderData),
 		)
 
 		return
@@ -64,20 +64,24 @@ func (r *projectResource) Metadata(_ context.Context, req resource.MetadataReque
 // Schema defines the schema for the resource.
 func (r *projectResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
+		Description: "Manages a project. Destroying it permanently deletes the project from Litmus, which needs Litmus 3.10.0 or later. " +
+			"Delete its environments first, because Litmus leaves them behind with their IDs still taken. " +
+			"To keep the project, use `terraform state rm` instead. " +
+			"Only owners of a project can rename or delete it.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
-				Description: "Project ID",
+				Description: "ID of the project.",
 				Computed:    true,
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},
 			},
 			"name": schema.StringAttribute{
-				Description: "Name of the Project",
+				Description: "Name of the project. It has to be unique in the control plane.",
 				Required:    true,
 			},
 			"last_updated": schema.StringAttribute{
-				Description: "Date of last modification",
+				Description: "When Terraform last created, updated or imported the project.",
 				Computed:    true,
 			},
 		},
@@ -94,7 +98,7 @@ func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest
 		return
 	}
 
-	project, err := r.client.CreateProject(plan.Name.ValueString())
+	project, err := r.client.CreateProject(ctx, litmus.CreateProjectRequest{Name: plan.Name.ValueString()})
 	if err != nil {
 		resp.Diagnostics.AddError(
 			"Error creating project",
@@ -107,11 +111,7 @@ func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest
 	plan.LastUpdated = types.StringValue(time.Now().Format(time.RFC850))
 
 	// Set the state to populate all the data
-	diags = resp.State.Set(ctx, plan)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 }
 
 // Read refreshes the Terraform state with the latest data.
@@ -123,8 +123,12 @@ func (r *projectResource) Read(ctx context.Context, req resource.ReadRequest, re
 		return
 	}
 
-	project, err := r.client.GetProjectById(state.ID.ValueString())
+	project, err := r.client.GetProject(ctx, state.ID.ValueString())
 	if err != nil {
+		if r.isProjectGone(ctx, state.ID.ValueString()) {
+			resp.State.RemoveResource(ctx)
+			return
+		}
 		resp.Diagnostics.AddError(
 			"Error reading Litmus Chaos Project",
 			"Could not read Litmus Chaos Project ID "+state.ID.ValueString()+": "+err.Error(),
@@ -136,11 +140,7 @@ func (r *projectResource) Read(ctx context.Context, req resource.ReadRequest, re
 	state.Name = types.StringValue(project.Name)
 
 	// Set refreshed state
-	diags = resp.State.Set(ctx, &state)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
 // Update updates the resource and sets the updated Terraform state on success.
@@ -152,7 +152,7 @@ func (r *projectResource) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 
-	_, err := r.client.UpdateProjectName(plan.ID.ValueString(), plan.Name.ValueString())
+	err := r.client.RenameProject(ctx, plan.ID.ValueString(), plan.Name.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddError(
 			"Error updating Litmus Chaos Project Name",
@@ -163,27 +163,48 @@ func (r *projectResource) Update(ctx context.Context, req resource.UpdateRequest
 
 	plan.LastUpdated = types.StringValue(time.Now().Format(time.RFC850))
 
-	diags = resp.State.Set(ctx, &plan)
-	resp.Diagnostics.Append(diags...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// Delete permanently deletes the project.
+func (r *projectResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state projectResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+
+	id := state.ID.ValueString()
+	if err := r.client.DeleteProject(ctx, id); err != nil {
+		if r.isProjectGone(ctx, id) {
+			return
+		}
+		resp.Diagnostics.AddError(
+			"Error deleting Litmus Chaos Project",
+			"Could not delete Litmus Chaos project with ID "+id+": "+err.Error()+". Only owners of a project can delete it.",
+		)
+	}
 }
 
-// Delete deletes the resource and removes the Terraform state on success.
-func (r *projectResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
-	tflog.Warn(ctx, "DELETE not implemented as Litmus Chaos doesn't support project deletion")
+// isProjectGone reports whether a project was certainly deleted, after another request
+// for it failed: Litmus answers that request alike for missing and forbidden projects.
+//
+// The role is the only thing that any user can ask about any project. Without a role the
+// project still exists, but the caller is not a member.
+func (r *projectResource) isProjectGone(ctx context.Context, id string) bool {
+	_, err := r.client.GetProjectRole(ctx, id)
+	return errors.Is(err, litmus.ErrNotFound)
 }
 
 // ImportState imports the resource to the Terraform state.
 func (r *projectResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	var plan projectResourceModel
 
-	project, err := r.client.GetProjectById(req.ID)
+	project, err := r.client.GetProject(ctx, req.ID)
 	if err != nil {
 		resp.Diagnostics.AddError(
 			"Error importing Litmus Chaos Project",
-			"Could not import Litmus Chaos project with ID "+plan.ID.ValueString()+": "+err.Error(),
+			"Could not import Litmus Chaos project with ID "+req.ID+": "+err.Error(),
 		)
 		return
 	}
@@ -192,9 +213,5 @@ func (r *projectResource) ImportState(ctx context.Context, req resource.ImportSt
 	plan.Name = types.StringValue(project.Name)
 	plan.LastUpdated = types.StringValue(time.Now().Format(time.RFC850))
 
-	diags := resp.State.Set(ctx, &plan)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }

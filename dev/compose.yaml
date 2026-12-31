@@ -1,0 +1,94 @@
+# Litmus control plane for development and integration tests only. It has no web
+# UI, no Kubernetes and well-known passwords.
+name: litmus-provider-dev
+
+x-common: &common
+  VERSION: ${LITMUS_VERSION:-3.33.0}
+  DB_SERVER: mongodb://mongo:27017/?replicaSet=rs0
+  DB_USER: root
+  DB_PASSWORD: "1234"
+  ALLOWED_ORIGINS: ".*"
+  ENABLE_INTERNAL_TLS: "false"
+  OAUTH_ENABLED: "false"
+  REST_PORT: "3000"
+  GRPC_PORT: "3030"
+
+services:
+  mongo:
+    image: mongo:6
+    # Litmus uses transactions, which need a replica set, which needs a key file.
+    entrypoint:
+      - bash
+      - -c
+      - >-
+        echo litmuslocalkey > /tmp/key && chmod 400 /tmp/key && chown mongodb /tmp/key &&
+        exec docker-entrypoint.sh mongod --replSet rs0 --bind_ip_all --keyFile /tmp/key
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: root
+      MONGO_INITDB_ROOT_PASSWORD: "1234"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          mongosh -u root -p 1234 --quiet --eval
+          'try { rs.status() } catch (e) { rs.initiate({_id: "rs0", members: [{_id: 0, host: "mongo:27017"}]}) };
+          if (!db.hello().isWritablePrimary) quit(1)'
+      interval: 3s
+      retries: 40
+
+  auth:
+    image: litmuschaos/litmusportal-auth-server:${LITMUS_VERSION:-3.33.0}
+    restart: on-failure
+    depends_on:
+      mongo:
+        condition: service_healthy
+    environment:
+      <<: *common
+      ADMIN_USERNAME: admin
+      ADMIN_PASSWORD: litmus
+      STRICT_PASSWORD_POLICY: "false"
+      LITMUS_GQL_GRPC_ENDPOINT: graphql
+      LITMUS_GQL_GRPC_PORT: "8000"
+
+  graphql:
+    image: litmuschaos/litmusportal-server:${LITMUS_VERSION:-3.33.0}
+    restart: on-failure
+    depends_on:
+      mongo:
+        condition: service_healthy
+    environment:
+      <<: *common
+      REST_PORT: "8080"
+      GRPC_PORT: "8000"
+      LITMUS_AUTH_GRPC_ENDPOINT: auth
+      LITMUS_AUTH_GRPC_PORT: "3030"
+      INFRA_COMPATIBLE_VERSIONS: '["${LITMUS_VERSION:-3.33.0}"]'
+      INFRA_DEPLOYMENTS: "[]"
+      DEFAULT_HUB_BRANCH_NAME: master
+      REMOTE_HUB_MAX_SIZE: "5000000"
+      # Mandatory settings, only used when installing agents in a cluster.
+      WORKFLOW_HELPER_IMAGE_VERSION: unused
+      CONTAINER_RUNTIME_EXECUTOR: unused
+      SUBSCRIBER_IMAGE: unused
+      EVENT_TRACKER_IMAGE: unused
+      ARGO_WORKFLOW_CONTROLLER_IMAGE: unused
+      ARGO_WORKFLOW_EXECUTOR_IMAGE: unused
+      LITMUS_CHAOS_OPERATOR_IMAGE: unused
+      LITMUS_CHAOS_RUNNER_IMAGE: unused
+      LITMUS_CHAOS_EXPORTER_IMAGE: unused
+
+  proxy:
+    image: nginx:alpine
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "127.0.0.1:${LITMUS_PORT:-1337}:80"
+    depends_on: [auth, graphql]
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          wget -qO- http://127.0.0.1/auth/readiness &&
+          wget -qO- --header 'Content-Type: application/json' --post-data '{"query":"{__typename}"}' http://127.0.0.1/api/query
+      interval: 3s
+      retries: 40
