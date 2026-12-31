@@ -9,14 +9,15 @@ Published on the [Terraform Registry](https://registry.terraform.io/providers/wi
 
 ## What it supports
 
-| Type        | Name                          | What it does                                                          |
-|-------------|-------------------------------|-----------------------------------------------------------------------|
-| Resource    | `litmus-chaos_project`        | Create, rename, import, and delete projects                           |
-| Resource    | `litmus-chaos_environment`    | Create, change, import, and delete environments                       |
-| Resource    | `litmus-chaos_project_member` | Invite users to a project, change their role, import, and remove them |
-| Data source | `litmus-chaos_user`           | Look up a user's ID, name, email, and role by username                |
+| Type        | Name                          | What it does                                                                   |
+|-------------|-------------------------------|--------------------------------------------------------------------------------|
+| Resource    | `litmus-chaos_project`        | Create, rename, import, and delete projects                                    |
+| Resource    | `litmus-chaos_environment`    | Create, change, import, and delete environments                                |
+| Resource    | `litmus-chaos_project_member` | Invite users to a project, change their role, import, and remove them          |
+| Resource    | `litmus-chaos_infrastructure` | Register, import, and delete infrastructures, with the manifest of their agent |
+| Data source | `litmus-chaos_user`           | Look up a user's ID, name, email, and role by username                         |
 
-Chaos infrastructures and experiments are not supported yet.
+Chaos experiments are not supported yet.
 
 It is tested with Litmus 3.33.0. Versions 0.2.0 and older cannot manage projects on
 Litmus 3.
@@ -115,7 +116,7 @@ make build     # build
 make generate  # format the examples and regenerate docs/
 make lint      # golangci-lint
 make test      # unit tests
-make up        # local Litmus on http://localhost:1337
+make up        # local Litmus on http://localhost:1337, and a k3s cluster
 make testacc   # every test, against that Litmus
 make down      # stop it and delete its data
 ```
