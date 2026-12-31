@@ -341,6 +341,16 @@ func (r *experimentResource) pauseForever(ctx context.Context, state experimentR
 
 	// Litmus saves the pause before it tells the agent, so trying again has to repeat it.
 	diags.Append(setFlag(ctx, private, scheduleUnconfirmed, true)...)
+	if err := r.client.SetExperimentScheduleEnabled(ctx, projectID, state.ID.ValueString(), false); err != nil {
+		// That fails if a probe of the experiment was deleted, and saving it does not.
+		if saveErr := r.savePaused(ctx, state, experiment); saveErr != nil {
+			return errors.Join(err, saveErr)
+		}
+	}
+	return r.askAgent(ctx, infrastructureID)
+}
+
+func (r *experimentResource) savePaused(ctx context.Context, state experimentResourceModel, experiment *litmus.Experiment) error {
 	manifest, err := parseManifest(experiment.Manifest)
 	if err != nil {
 		return err
@@ -350,13 +360,9 @@ func (r *experimentResource) pauseForever(ctx context.Context, state experimentR
 	if err != nil {
 		return err
 	}
-	// SetExperimentScheduleEnabled would fail if a probe of the experiment was deleted.
-	if err := r.client.UpdateExperiment(ctx, projectID, state.ID.ValueString(), litmus.ExperimentSpec{
-		InfrastructureID: infrastructureID, Description: experiment.Description, Tags: experiment.Tags, Manifest: string(raw),
-	}); err != nil {
-		return err
-	}
-	return r.askAgent(ctx, infrastructureID)
+	return r.client.UpdateExperiment(ctx, state.ProjectID.ValueString(), state.ID.ValueString(), litmus.ExperimentSpec{
+		InfrastructureID: experiment.Infrastructure.ID, Description: experiment.Description, Tags: experiment.Tags, Manifest: string(raw),
+	})
 }
 
 // ImportState takes the IDs of the project and the experiment, separated by a slash.

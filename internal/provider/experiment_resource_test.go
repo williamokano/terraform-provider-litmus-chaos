@@ -441,10 +441,15 @@ func TestWaitForAgent(t *testing.T) {
 		}
 	}
 
+	r := &experimentResource{client: fakeLitmus(t, map[string]answer{"listInfras": active}, litmus.WithHTTPClient(&http.Client{Timeout: 300 * time.Millisecond}))}
+	if _, err := r.waitForAgent(t.Context(), "project", "infra", true); err == nil || !strings.Contains(err.Error(), "did not connect") {
+		t.Errorf("no answer: got %v", err)
+	}
+
 	agentTimeout, agentInterval = time.Hour, time.Hour
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
-	r := &experimentResource{client: fakeLitmus(t, map[string]answer{"listInfras": infrastructures(`{"infraID":"infra"}`)})}
+	r = &experimentResource{client: fakeLitmus(t, map[string]answer{"listInfras": infrastructures(`{"infraID":"infra"}`)})}
 	if _, err := r.waitForAgent(ctx, "project", "infra", true); err != context.DeadlineExceeded { //nolint:errorlint // not from the request
 		t.Errorf("canceled: got %v", err)
 	}
@@ -483,34 +488,37 @@ func TestExperimentDelete(t *testing.T) {
 	exists := answer{body: `{"role":"Owner"}`}
 	gone := answer{http.StatusBadRequest, `{"error":"project does not exist"}`}
 	active, away := infrastructures(`{"infraID":"infra","isActive":true}`), infrastructures(`{"infraID":"infra"}`)
-	deleted, updated := answer{body: `{"data":{"deleteChaosExperiment":true}}`}, answer{body: `{"data":{"updateChaosExperiment":{"experimentID":"id"}}}`}
+	deleted, updated := answer{body: `{"data":{"deleteChaosExperiment":true}}`}, answer{body: `{"data":{"updateCronExperimentState":true}}`}
+	saves := answer{body: `{"data":{"updateChaosExperiment":{"experimentID":"id"}}}`}
 	broken := answer{status: http.StatusBadGateway}
 	enabled, disabled := types.BoolValue(true), types.BoolValue(false)
 	const mustNotDelete = "must not be deleted"
 	for name, test := range map[string]struct {
-		state                                  types.Bool
-		get, role, list, agent, update, remove answer
-		wantErr, wantWarning                   string
+		state                                 types.Bool
+		get, role, list, agent, pause, remove answer
+		wantErr, wantWarning                  string
+		save                                  answer
 	}{
-		"running":           {enabled, running, exists, active, agentAnswers, updated, deleted, "", ""},
-		"agent away":        {enabled, running, exists, away, agentSilent, updated, fails(mustNotDelete), "did not connect", ""},
-		"only in Litmus":    {enabled, running, exists, active, agentSilent, updated, fails(mustNotDelete), "did not connect", ""},
-		"not paused":        {enabled, running, exists, active, agentAnswers, broken, fails(mustNotDelete), "502", ""},
-		"started by others": {disabled, running, exists, away, agentSilent, updated, fails(mustNotDelete), "did not connect", ""},
-		"unconfirmed":       {types.BoolNull(), paused, exists, away, agentSilent, updated, fails(mustNotDelete), "did not connect", ""},
-		"not refreshed":     {enabled, paused, exists, away, agentSilent, updated, fails(mustNotDelete), "did not connect", ""},
-		"paused":            {disabled, paused, exists, broken, agentSilent, broken, deleted, "", ""},
-		"no infrastructure": {enabled, running, exists, infrastructures(""), agentSilent, updated, deleted, "", "may still be running"},
-		"already gone":      {enabled, fails("no matching experiments"), exists, active, agentAnswers, updated, fails("already deleted"), "", ""},
-		"project gone":      {enabled, fails("permission_denied"), gone, active, agentAnswers, updated, fails("permission_denied"), "", ""},
-		"something else":    {enabled, fails("mongo: no documents in result"), exists, active, agentAnswers, updated, fails(mustNotDelete), "no documents", ""},
-		"no answer":         {enabled, broken, exists, active, agentAnswers, updated, fails(mustNotDelete), "502", ""},
-		"not deleted":       {disabled, paused, exists, active, agentAnswers, updated, fails("some problem"), "some problem", ""},
+		"running":           {enabled, running, exists, active, agentAnswers, updated, deleted, "", "", answer{}},
+		"agent away":        {enabled, running, exists, away, agentSilent, updated, fails(mustNotDelete), "did not connect", "", answer{}},
+		"only in Litmus":    {enabled, running, exists, active, agentSilent, updated, fails(mustNotDelete), "did not connect", "", answer{}},
+		"not paused":        {enabled, running, exists, active, agentAnswers, broken, fails(mustNotDelete), "502", "", broken},
+		"probe deleted":     {enabled, running, exists, active, agentAnswers, fails("probe not found"), deleted, "", "", saves},
+		"started by others": {disabled, running, exists, away, agentSilent, updated, fails(mustNotDelete), "did not connect", "", answer{}},
+		"unconfirmed":       {types.BoolNull(), paused, exists, away, agentSilent, updated, fails(mustNotDelete), "did not connect", "", answer{}},
+		"not refreshed":     {enabled, paused, exists, away, agentSilent, updated, fails(mustNotDelete), "did not connect", "", answer{}},
+		"paused":            {disabled, paused, exists, broken, agentSilent, broken, deleted, "", "", answer{}},
+		"no infrastructure": {enabled, running, exists, infrastructures(""), agentSilent, updated, deleted, "", "may still be running", answer{}},
+		"already gone":      {enabled, fails("no matching experiments"), exists, active, agentAnswers, updated, fails("already deleted"), "", "", answer{}},
+		"project gone":      {enabled, fails("permission_denied"), gone, active, agentAnswers, updated, fails("permission_denied"), "", "", answer{}},
+		"something else":    {enabled, fails("mongo: no documents in result"), exists, active, agentAnswers, updated, fails(mustNotDelete), "no documents", "", answer{}},
+		"no answer":         {enabled, broken, exists, active, agentAnswers, updated, fails(mustNotDelete), "502", "", answer{}},
+		"not deleted":       {disabled, paused, exists, active, agentAnswers, updated, fails("some problem"), "some problem", "", answer{}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := &experimentResource{client: fakeLitmus(t, map[string]answer{
 				"getExperiment": test.get, "/auth/get_project_role/project": test.role, "listInfras": test.list, "agent": test.agent,
-				"updateChaosExperiment": test.update, "deleteChaosExperiment": test.remove,
+				"updateCronExperimentState": test.pause, "updateChaosExperiment": test.save, "deleteChaosExperiment": test.remove,
 			})}
 			state := scheduledExperiment(true)
 			state.ScheduleEnabled = test.state
@@ -537,7 +545,7 @@ func TestExperimentDeleteAgain(t *testing.T) {
 		"getExperiment":         experimentAnswer(t, saved(t, cron, false)),
 		"listInfras":            {body: `{"data":{"listInfras":{"totalNoOfInfras":1,"infras":[{"infraID":"infra","isActive":true}]}}}`},
 		"agent":                 agentAnswers,
-		"updateChaosExperiment": {status: http.StatusBadGateway},
+		"updateChaosExperiment": {status: http.StatusBadGateway}, "updateCronExperimentState": {status: http.StatusBadGateway},
 	}
 	r := &experimentResource{client: fakeLitmus(t, answers)}
 	state := stateOf(t, r, scheduledExperiment(true))
