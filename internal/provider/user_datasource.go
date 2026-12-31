@@ -107,9 +107,5 @@ func (d *userDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 		state.Email = types.StringValue(user.Email)
 	}
 
-	diags = resp.State.Set(ctx, state)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
 }
