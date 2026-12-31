@@ -269,6 +269,7 @@ func (p *litmusChaosProvider) Resources(_ context.Context) []func() resource.Res
 		NewProjectResource,
 		NewEnvironmentResource,
 		NewProjectMemberResource,
+		NewInfrastructureResource,
 	}
 }
 

@@ -1,5 +1,5 @@
 # Litmus control plane for development and integration tests only. It has no web
-# UI, no Kubernetes and well-known passwords.
+# UI and well-known passwords. The k3s cluster is for the agents of infrastructures.
 name: litmus-provider-dev
 
 x-common: &common
@@ -63,19 +63,22 @@ services:
       LITMUS_AUTH_GRPC_ENDPOINT: auth
       LITMUS_AUTH_GRPC_PORT: "3030"
       INFRA_COMPATIBLE_VERSIONS: '["${LITMUS_VERSION:-3.33.0}"]'
+      # Agents find Litmus here from the cluster. See the DNS of k3s below.
+      CHAOS_GRAPH_QL_ENDPOINT: http://proxy/api
+      # What agents wait for before they connect. Nothing, to make the tests faster.
       INFRA_DEPLOYMENTS: "[]"
       DEFAULT_HUB_BRANCH_NAME: master
       REMOTE_HUB_MAX_SIZE: "5000000"
-      # Mandatory settings, only used when installing agents in a cluster.
-      WORKFLOW_HELPER_IMAGE_VERSION: unused
-      CONTAINER_RUNTIME_EXECUTOR: unused
-      SUBSCRIBER_IMAGE: unused
-      EVENT_TRACKER_IMAGE: unused
-      ARGO_WORKFLOW_CONTROLLER_IMAGE: unused
-      ARGO_WORKFLOW_EXECUTOR_IMAGE: unused
-      LITMUS_CHAOS_OPERATOR_IMAGE: unused
-      LITMUS_CHAOS_RUNNER_IMAGE: unused
-      LITMUS_CHAOS_EXPORTER_IMAGE: unused
+      # What the manifests of agents install, as in the Helm chart of Litmus.
+      WORKFLOW_HELPER_IMAGE_VERSION: ${LITMUS_VERSION:-3.33.0}
+      CONTAINER_RUNTIME_EXECUTOR: k8sapi
+      SUBSCRIBER_IMAGE: litmuschaos/litmusportal-subscriber:${LITMUS_VERSION:-3.33.0}
+      EVENT_TRACKER_IMAGE: litmuschaos/litmusportal-event-tracker:${LITMUS_VERSION:-3.33.0}
+      ARGO_WORKFLOW_CONTROLLER_IMAGE: litmuschaos/workflow-controller:v3.3.1
+      ARGO_WORKFLOW_EXECUTOR_IMAGE: litmuschaos/argoexec:v3.3.1
+      LITMUS_CHAOS_OPERATOR_IMAGE: litmuschaos/chaos-operator:${LITMUS_VERSION:-3.33.0}
+      LITMUS_CHAOS_RUNNER_IMAGE: litmuschaos/chaos-runner:${LITMUS_VERSION:-3.33.0}
+      LITMUS_CHAOS_EXPORTER_IMAGE: litmuschaos/chaos-exporter:${LITMUS_VERSION:-3.33.0}
 
   proxy:
     image: nginx:alpine
@@ -92,3 +95,35 @@ services:
           wget -qO- --header 'Content-Type: application/json' --post-data '{"query":"{__typename}"}' http://127.0.0.1/api/query
       interval: 3s
       retries: 40
+
+  k3s:
+    image: rancher/k3s:v1.37.4-k3s1
+    privileged: true
+    depends_on: [proxy]
+    tmpfs: [/run, /var/run]
+    # Pods do not use the DNS of Docker, so theirs has to know the proxy.
+    entrypoint:
+      - sh
+      - -c
+      - |
+        ip=$$(nslookup proxy 127.0.0.11 | awk '/^Address/ {ip = $$NF} END {print ip}')
+        mkdir -p /var/lib/rancher/k3s/server/manifests
+        cat > /var/lib/rancher/k3s/server/manifests/proxy-dns.yaml <<YAML
+        apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: coredns-custom
+          namespace: kube-system
+        data:
+          proxy.server: |
+            proxy:53 {
+              hosts {
+                $$ip proxy
+              }
+            }
+        YAML
+        exec k3s server --disable traefik,servicelb,metrics-server
+    healthcheck:
+      test: kubectl get serviceaccount default
+      interval: 2s
+      retries: 60
