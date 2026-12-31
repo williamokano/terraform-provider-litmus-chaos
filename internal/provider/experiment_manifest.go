@@ -215,16 +215,23 @@ func checkFault(template map[string]any) (probes []string, err error) {
 // request returns the JSON for Litmus. Schedules are always saved as paused, because Litmus
 // sends changes to the agent without the probes. Starting them sends everything.
 func (m experimentManifest) request() (string, error) {
-	for _, template := range m.templates() {
-		if err := fixProbeReferences(template); err != nil {
-			return "", err
-		}
+	if err := m.fixProbeReferences(); err != nil {
+		return "", err
 	}
 	if m.isScheduled() {
 		at[map[string]any](m, "spec")["suspend"] = true
 	}
 	raw, err := json.Marshal(m)
 	return string(raw), err
+}
+
+func (m experimentManifest) fixProbeReferences() error {
+	for _, template := range m.templates() {
+		if err := fixProbeReferences(template); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // fixProbeReferences writes the probes of a fault like Litmus needs them: it silently runs
@@ -323,17 +330,23 @@ func readManifest(text string) (manifest string, enabled bool, err error) {
 	return string(raw), enabled, err
 }
 
-// isSameManifest reports whether two manifests only differ in their format. When one comes
-// from Litmus, it also ignores what Litmus adds.
-func isSameManifest(a, b string, fromLitmus bool) bool {
-	x, errX := parseManifest(a)
-	y, errY := parseManifest(b)
+// isSameManifest reports whether the manifests of the state and the configuration only
+// differ in their format. When the one in the state comes from Litmus, it also ignores what
+// Litmus and the provider change when saving.
+func isSameManifest(state, config string, fromLitmus bool) bool {
+	x, errX := parseManifest(state)
+	y, errY := parseManifest(config)
 	if err := cmp.Or(errX, errY); err != nil {
 		return false
 	}
 	if fromLitmus {
 		x.withoutAdditions()
 		y.withoutAdditions()
+		// Compare with what would be sent. The one in Litmus stays as it is, because there a
+		// probeRef in another format is a real difference: the fault runs without its probes.
+		if err := y.fixProbeReferences(); err != nil {
+			return false
+		}
 	}
 	return reflect.DeepEqual(x, y)
 }

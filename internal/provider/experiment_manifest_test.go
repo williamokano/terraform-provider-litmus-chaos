@@ -229,3 +229,56 @@ func TestReadManifestKeepsWeightWithLabels(t *testing.T) {
 		t.Errorf("got %s, %v", got, err)
 	}
 }
+
+// The provider changes the format of the probes when saving, which is not a difference.
+func TestIsSameManifestAfterFixingProbes(t *testing.T) {
+	const good = `{"name":"web","mode":"SOT"}`
+	for _, schedule := range []string{"", "0 0 * * *"} {
+		original := strings.Replace(workflowYAML("a", "b", schedule, "web"), good, `{"mode":"SOT","name":"web"}`, 1)
+		manifest, err := parseManifest(original)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sent, err := manifest.request()
+		if err != nil {
+			t.Fatal(err)
+		}
+		imported := saved(t, sent, true)
+		if !isSameManifest(imported, original, true) {
+			t.Error("only the format changed")
+		}
+		for _, other := range []string{`{"mode":"EOT","name":"web"}`, `{"mode":"SOT","name":"api"}`} {
+			if isSameManifest(imported, strings.Replace(original, `{"mode":"SOT","name":"web"}`, other, 1), true) {
+				t.Errorf("%s is another probe", other)
+			}
+		}
+	}
+}
+
+// Litmus treats these differently, so they have to be in the plan.
+func TestIsSameManifestFindsRealDifferences(t *testing.T) {
+	const good = `[{"name":"web","mode":"SOT"}]`
+	original := workflowYAML("a", "b", "0 0 * * *", "web")
+	replace := func(before, after string) string {
+		if !strings.Contains(original, before) {
+			t.Fatalf("no %q in the manifest", before)
+		}
+		return strings.Replace(original, before, after, 1)
+	}
+	for name, test := range map[string]struct {
+		state, config string
+		fromLitmus    bool
+	}{
+		"order of the probe in Litmus":  {saved(t, replace(good, `[{"mode":"SOT","name":"web"}]`), true), original, true},
+		"spaces of the probe in Litmus": {saved(t, replace(good, `[ {"name":"web","mode":"SOT"}]`), true), original, true},
+		"wrong order in both, which saving repairs": {
+			saved(t, replace(good, `[{"mode":"SOT","name":"web"}]`), true), replace(good, `[{"mode":"SOT","name":"web"}]`), true,
+		},
+		"quotes":              {replace("spec: {}", "spec: {x: yes}"), replace("spec: {}", `spec: {x: "yes"}`), false},
+		"quotes, from Litmus": {saved(t, replace("spec: {}", "spec: {x: yes}"), true), replace("spec: {}", `spec: {x: "yes"}`), true},
+	} {
+		if isSameManifest(test.state, test.config, test.fromLitmus) {
+			t.Errorf("%s: not found", name)
+		}
+	}
+}
