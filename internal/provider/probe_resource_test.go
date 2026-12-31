@@ -370,6 +370,7 @@ func TestExpectedValues(t *testing.T) {
 		{"string", "contains", "", false},
 		{"string", "contains", "(", true},
 		{"string", "matches", "", false},
+		{"string", "notMatches", "", false},
 		{"string", "matches", "(", false},
 		{"string", "notMatches", "^a+$", true},
 		{"string", "oneOf", "a,b", true},

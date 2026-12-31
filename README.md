@@ -18,7 +18,10 @@ Published on the [Terraform Registry](https://registry.terraform.io/providers/wi
 | Resource    | `litmus-chaos_hub`            | Add git repositories with faults to a project, change, import, and delete them |
 | Resource    | `litmus-chaos_probe`          | Create, change, import, and delete probes                                      |
 | Resource    | `litmus-chaos_user`           | Create users, set their password, import, and deactivate them                  |
-| Data source | `litmus-chaos_user`           | Look up a user's ID, name, email, and role by username                         |
+
+There are data sources for all of them. The singular ones, such as `litmus-chaos_project`,
+look up one by ID or name. The plural ones, such as `litmus-chaos_projects`, list the ones
+that match some filters, such as a regular expression for the name, tags or a type.
 
 Chaos experiments are not supported yet.
 
