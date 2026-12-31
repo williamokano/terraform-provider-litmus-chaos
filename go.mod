@@ -7,7 +7,7 @@ require (
 	github.com/hashicorp/terraform-plugin-go v0.31.0
 	github.com/hashicorp/terraform-plugin-log v0.11.0
 	github.com/hashicorp/terraform-plugin-testing v1.16.0
-	github.com/williamokano/litmus-chaos-thin-client v1.0.0
+	github.com/williamokano/litmus-chaos-thin-client v1.1.0
 )
 
 require (

@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -130,7 +131,7 @@ func (r *projectResource) Read(ctx context.Context, req resource.ReadRequest, re
 		}
 		resp.Diagnostics.AddError(
 			"Error reading Litmus Chaos Project",
-			"Could not read Litmus Chaos Project ID "+state.ID.ValueString()+": "+err.Error()+goneHint,
+			"Could not read Litmus Chaos Project ID "+state.ID.ValueString()+": "+err.Error(),
 		)
 		return
 	}
@@ -180,23 +181,19 @@ func (r *projectResource) Delete(ctx context.Context, req resource.DeleteRequest
 		}
 		resp.Diagnostics.AddError(
 			"Error deleting Litmus Chaos Project",
-			"Could not delete Litmus Chaos project with ID "+id+": "+err.Error()+". Only owners of a project can delete it."+goneHint,
+			"Could not delete Litmus Chaos project with ID "+id+": "+err.Error()+". Only owners of a project can delete it.",
 		)
 	}
 }
 
-// goneHint follows errors that may come from a project that no longer exists.
-const goneHint = "\n\nIf the project was deleted outside Terraform, remove it from the state with `terraform state rm`."
-
 // isProjectGone reports whether a project was certainly deleted, after another request
 // for it failed: Litmus answers that request alike for missing and forbidden projects.
 //
-// Projects always have members, and admins can list those of any project, so none means
-// that it is gone. Other users get an error, and then nothing is certain. Do not look for
-// it in the list of projects instead: it only has those the caller is a member of.
+// The role is the only thing that any user can ask about any project. Without a role the
+// project still exists, but the caller is not a member.
 func (r *projectResource) isProjectGone(ctx context.Context, id string) bool {
-	members, err := r.client.ListMembers(ctx, id)
-	return err == nil && len(members) == 0
+	_, err := r.client.GetProjectRole(ctx, id)
+	return errors.Is(err, litmus.ErrNotFound)
 }
 
 // ImportState imports the resource to the Terraform state.

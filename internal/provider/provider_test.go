@@ -2,6 +2,7 @@ package provider
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	litmus "github.com/williamokano/litmus-chaos-thin-client"
 )
@@ -52,6 +54,40 @@ func testAccClient(t *testing.T) *litmus.Client {
 	t.Setenv("LITMUS_CHAOS_PASSWORD", credentials.Password)
 
 	client, err := litmus.New(t.Context(), host, credentials)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+// testAccUserClient does the same as testAccClient for a new user who is not an admin.
+func testAccUserClient(t *testing.T, admin *litmus.Client) *litmus.Client {
+	t.Helper()
+	initial := litmus.Credentials{Username: "tfacc" + acctest.RandString(8), Password: "Aa1@" + acctest.RandString(12)}
+	_, err := admin.CreateUser(t.Context(), litmus.CreateUserRequest{
+		Username: initial.Username, Password: initial.Password, Role: litmus.RoleUser,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { // Litmus cannot delete users
+		if err := admin.DeactivateUser(context.WithoutCancel(t.Context()), initial.Username); err != nil {
+			t.Error(err)
+		}
+	})
+
+	host := os.Getenv("LITMUS_CHAOS_HOST")
+	client, err := litmus.New(t.Context(), host, initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	password := "Aa1@" + acctest.RandString(12)
+	if err := client.UpdatePassword(t.Context(), initial.Password, password); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LITMUS_CHAOS_USERNAME", initial.Username)
+	t.Setenv("LITMUS_CHAOS_PASSWORD", password)
+	client, err = litmus.New(t.Context(), host, litmus.Credentials{Username: initial.Username, Password: password})
 	if err != nil {
 		t.Fatal(err)
 	}

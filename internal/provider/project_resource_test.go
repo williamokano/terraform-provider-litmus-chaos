@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -13,6 +14,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	litmus "github.com/williamokano/litmus-chaos-thin-client"
 )
 
 const projectAddress = "litmus-chaos_project.test"
@@ -22,19 +24,22 @@ func projectConfig(name string) string {
 }
 
 func TestAccProjectResource(t *testing.T) {
-	client := testAccClient(t)
+	admin := testAccClient(t)
+	t.Run("admin", func(t *testing.T) { testAccProjectResource(t, admin) })
+	// Litmus answers differently to other users, for example about missing projects.
+	t.Run("user", func(t *testing.T) { testAccProjectResource(t, testAccUserClient(t, admin)) })
+}
+
+func testAccProjectResource(t *testing.T, client *litmus.Client) {
+	t.Helper()
 	name := acctest.RandomWithPrefix("tf-acc")
 	var id string
 
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		CheckDestroy: func(*terraform.State) error {
-			members, err := client.ListMembers(t.Context(), id)
-			if err != nil {
-				return err
-			}
-			if len(members) != 0 {
-				return fmt.Errorf("project %s is still in Litmus", id)
+			if _, err := client.GetProjectRole(t.Context(), id); !errors.Is(err, litmus.ErrNotFound) {
+				return fmt.Errorf("project %s is still in Litmus: %w", id, err)
 			}
 			return nil
 		},
@@ -100,22 +105,26 @@ func TestAccProjectResource(t *testing.T) {
 func TestProjectFailures(t *testing.T) {
 	refused := answer{http.StatusUnauthorized, `{"error":"unauthorized"}`}
 	broken := answer{http.StatusInternalServerError, `{"error":"server_error"}`}
+	missing := answer{http.StatusBadRequest, `{"error":"project does not exist"}`}
 	tests := map[string]struct {
-		request, members answer
-		wantGone         bool
+		request, role answer
+		wantGone      bool
 	}{
-		"gone, as admin":              {broken, answer{body: `{"data":null}`}, true},
-		"gone, and refused to delete": {refused, answer{body: `{"data":null}`}, true},
-		"owned by someone else":       {refused, answer{body: `{"data":[{"userID":"other"}]}`}, false},
-		"no access, or gone":          {refused, refused, false},
-		"outage":                      {broken, broken, false},
+		"gone, as admin":        {broken, missing, true},
+		"gone, as user":         {refused, missing, true},
+		"not a member":          {refused, answer{body: `{"role":"N/A"}`}, false},
+		"not an owner":          {refused, answer{body: `{"role":"Viewer"}`}, false},
+		"token expired":         {refused, refused, false},
+		"outage":                {broken, broken, false},
+		"broken proxy":          {broken, answer{body: `{}`}, false},
+		"proxy without backend": {answer{status: http.StatusNotFound}, answer{status: http.StatusNotFound}, false},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
 			r := &projectResource{client: fakeLitmus(t, map[string]answer{
-				"/auth/get_project/id":             test.request,
-				"/auth/delete_project/id":          test.request,
-				"/auth/get_project_members/id/all": test.members,
+				"/auth/get_project/id":      test.request,
+				"/auth/delete_project/id":   test.request,
+				"/auth/get_project_role/id": test.role,
 			})}
 			var schema fwresource.SchemaResponse
 			r.Schema(t.Context(), fwresource.SchemaRequest{}, &schema)

@@ -24,9 +24,8 @@ Litmus 3.
 > keep a project, use `terraform state rm` instead. Litmus leaves the environments of a
 > deleted project behind, so delete them first. Only owners of a project can delete it.
 
-When a project was deleted outside Terraform, an admin account creates it again. Litmus
-does not tell other users whether it is gone, so they get an error and have to remove it
-from the state themselves.
+A project deleted outside Terraform is created again. One that the account can no longer
+access stays in the state, with an error.
 
 Since version 0.3.0 there are no builds for 32-bit Windows on ARM, which Go no longer
 supports.
@@ -113,7 +112,7 @@ make down      # stop it and delete its data
 The tests ignore the `LITMUS_CHAOS_*` variables, so they cannot reach a real Litmus by
 accident. To use another one, set `LITMUS_TEST_HOST`, `LITMUS_TEST_USERNAME` and
 `LITMUS_TEST_PASSWORD`, with an admin who has already changed the initial password. The
-tests create a user, which Litmus can only deactivate afterwards.
+tests create users, which Litmus can only deactivate afterwards.
 
 Releases are cut by running the *Release* workflow, which picks the version from the
 commit messages.
