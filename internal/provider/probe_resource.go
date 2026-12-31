@@ -4,9 +4,12 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -124,10 +127,10 @@ func (r *probeResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 	optionalDuration := func(description string) schema.StringAttribute {
 		return schema.StringAttribute{Description: description, Optional: true, Validators: []validator.String{durationValidator{}}}
 	}
-	requiredDuration := func(description string) schema.StringAttribute {
-		return schema.StringAttribute{Description: description, Required: true, Validators: []validator.String{durationValidator{}}}
+	requiredDuration := func(description string, shortest time.Duration) schema.StringAttribute {
+		return schema.StringAttribute{Description: description, Required: true, Validators: []validator.String{durationValidator{shortest}}}
 	}
-	const list = " `oneOf` and `between` take values separated by commas, such as `"
+	const list = " `oneOf` and `between` take several, separated by commas without spaces, and the others cannot have commas. For example, `"
 	numbers := "one of `" + strings.Join(numberCriteria, "`, `") + "`."
 	comparator := schema.SingleNestedAttribute{
 		Description: "What to compare the output with.",
@@ -142,7 +145,7 @@ func (r *probeResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 				Description: "For numbers, " + numbers + " For strings, one of `" + strings.Join(stringCriteria, "`, `") + "`.",
 				Required:    true,
 			},
-			"value": schema.StringAttribute{Description: "Expected value." + list + "1,2`.", Required: true},
+			"value": schema.StringAttribute{Description: "Expected value." + list + "1,2` with `oneOf`.", Required: true},
 		},
 	}
 	kind := func(description string, attributes map[string]schema.Attribute, validators ...validator.Object) schema.SingleNestedAttribute {
@@ -191,8 +194,8 @@ func (r *probeResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 				Default:     setdefault.StaticValue(types.SetValueMust(types.StringType, nil)),
 				Validators:  []validator.Set{setvalidator.NoNullValues(), setvalidator.ValueStringsAre(notEmpty...)},
 			},
-			"timeout":          requiredDuration("How long each check can take, such as `5s`."),
-			"interval":         requiredDuration("Time between attempts, such as `2s`."),
+			"timeout":          requiredDuration("How long each check can take, such as `5s`.", time.Millisecond),
+			"interval":         requiredDuration("Time between attempts, such as `2s`.", 0),
 			"polling_interval": optionalDuration("Time between checks in the continuous modes, such as `1s`."),
 			"initial_delay":    optionalDuration("Time to wait before the first check, such as `10s`. Only for `command` and `prometheus`."),
 			"attempts": schema.Int64Attribute{
@@ -221,7 +224,7 @@ func (r *probeResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 					Validators:  []validator.String{stringvalidator.OneOf(numberCriteria...)},
 				},
 				"response_code": schema.StringAttribute{
-					Description: "Expected status, such as `200`." + list + "200,201`.",
+					Description: "Expected status, such as `200`." + list + "200,201` with `oneOf`.",
 					Required:    true,
 					Validators: []validator.String{stringvalidator.RegexMatches(
 						regexp.MustCompile(`^\d{3}(,\d{3})*$`), "must be a status, or several separated by commas without spaces",
@@ -234,22 +237,24 @@ func (r *probeResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 				"command":    required("Command to run."),
 				"comparator": comparator,
 				"source": schema.StringAttribute{
-					Description: "JSON object that describes the pod to run the command in, such as `jsonencode({ image = \"busybox\" })`. " +
+					Description: "JSON object that describes the pod to run the command in, such as `jsonencode({ image = \"busybox\" })`. It needs an `image`. " +
 						"Without it, the command runs in the pod of the fault.",
 					Optional:   true,
-					Validators: []validator.String{jsonObjectValidator{}},
+					Validators: []validator.String{sourceValidator{}},
 				},
 			}),
 			"prometheus": kind("Checks the result of a Prometheus query. It needs either `query` or `query_path`.", map[string]schema.Attribute{
 				"endpoint": required("URL of Prometheus."),
 				"query": schema.StringAttribute{
-					Description: "Query to run. Use single quotes in it, such as `up{job='api'}`, because the agent runs it in a shell between double quotes.",
-					Optional:    true,
+					Description: "Query to run. The agent runs it in a shell between double quotes, so use single quotes in it, such as " +
+						"`up{job='api'}`, and write `\\$1` for `$1` and `\\\\\\\\` for `\\\\`.",
+					Optional: true,
 					Validators: []validator.String{
 						stringvalidator.ExactlyOneOf(
 							path.MatchRelative().AtParent().AtName("query"), path.MatchRelative().AtParent().AtName("query_path"),
 						),
 						stringvalidator.RegexMatches(regexp.MustCompile("^[^\"`]+$"), "must not be empty or have double quotes or backquotes, which the shell of the agent takes. Use single quotes"),
+						shellVariableValidator{},
 					},
 				},
 				"query_path": optional("File with the query, in the pod of the fault."),
@@ -258,7 +263,7 @@ func (r *probeResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 					Required:    true,
 					Validators:  []validator.String{stringvalidator.OneOf(numberCriteria...)},
 				},
-				"value": required("Expected value." + list + "0.5,1`."),
+				"value": required("Expected value." + list + "0.5,1` with `between`."),
 			}),
 			"kubernetes": kind("Checks or deletes the Kubernetes resources that match the selectors.", map[string]schema.Attribute{
 				"group":          optional("API group of the resource, such as `apps`. Leave it out for the core one."),
@@ -268,9 +273,10 @@ func (r *probeResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 				"field_selector": optional("Field selector of the resources. `metadata.name=x` selects one by its name."),
 				"label_selector": optional("Label selector of the resources."),
 				"operation": schema.StringAttribute{
-					Description: "One of `present`, `absent` and `delete`, which deletes every match and needs a selector.",
-					Required:    true,
-					Validators:  []validator.String{stringvalidator.OneOf("present", "absent", "delete")},
+					Description: "One of `present`, `absent` and `delete`, which deletes every match and needs a selector. " +
+						"It also needs `namespace`, except for resources without one.",
+					Required:   true,
+					Validators: []validator.String{stringvalidator.OneOf("present", "absent", "delete")},
 				},
 			}),
 		},
@@ -299,6 +305,24 @@ func (r *probeResource) ValidateConfig(ctx context.Context, req resource.Validat
 		}
 	}
 
+	for _, expected := range []struct {
+		parent path.Path
+		kind   types.String
+		value  string
+	}{
+		{comparator, kind, "value"},
+		{path.Root("http"), types.StringValue("int"), "response_code"},
+		{path.Root("prometheus"), types.StringValue("float"), "value"},
+	} {
+		criteria, value := get(expected.parent.AtName("criteria")), get(expected.parent.AtName(expected.value))
+		if !isSet(expected.kind) || !isSet(criteria) || !isSet(value) {
+			continue
+		}
+		if err := checkExpected(expected.kind.ValueString(), criteria.ValueString(), value.ValueString()); err != nil {
+			resp.Diagnostics.AddAttributeError(expected.parent.AtName(expected.value), "Invalid "+expected.value, "It "+err.Error()+".")
+		}
+	}
+
 	kubernetes := path.Root("kubernetes")
 	if get(kubernetes.AtName("operation")).ValueString() == "delete" &&
 		get(kubernetes.AtName("field_selector")).IsNull() && get(kubernetes.AtName("label_selector")).IsNull() {
@@ -316,6 +340,34 @@ func (r *probeResource) ValidateConfig(ctx context.Context, req resource.Validat
 			}
 		}
 	}
+}
+
+// checkExpected refuses the values that the agent does not understand. It splits them all by
+// commas, whatever the criteria, and takes what it cannot read for zero or an empty text. Some
+// probes would then always pass.
+func checkExpected(kind, criteria, value string) error {
+	values := strings.Split(value, ",")
+	switch {
+	case criteria == "oneOf" && len(values) < 2:
+		return errors.New("needs at least two values separated by commas with oneOf")
+	case criteria == "between" && len(values) != 2:
+		return errors.New("needs two values separated by a comma with between")
+	case criteria != "oneOf" && criteria != "between" && len(values) > 1:
+		return errors.New("cannot have commas with " + criteria)
+	}
+	for _, v := range values {
+		var err error
+		switch kind {
+		case "int":
+			_, err = strconv.Atoi(v)
+		case "float":
+			_, err = strconv.ParseFloat(v, 64)
+		}
+		if err != nil {
+			return fmt.Errorf("has to be of type %s, without spaces, and %q is not", kind, v)
+		}
+	}
+	return nil
 }
 
 func (r *probeResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -517,6 +569,26 @@ func (m *probeResourceModel) set(ctx context.Context, probe *litmus.Probe) diag.
 		return diags
 	}
 
+	// Litmus has these, but the agent does not get them, or does not use them.
+	var ignored []string
+	if probe.HTTP != nil && probe.HTTP.InsecureSkipVerify {
+		ignored = append(ignored, "skipping TLS verification")
+	}
+	if probe.Kubernetes != nil && probe.Kubernetes.ResourceNames != "" {
+		ignored = append(ignored, "the names of the resources")
+	}
+	if settings.EvaluationTimeout != "" {
+		ignored = append(ignored, "the evaluation timeout")
+	}
+	if settings.Attempts != 0 && settings.Retries != 0 {
+		ignored = append(ignored, "the retries")
+	}
+	if len(ignored) > 0 {
+		diags.AddWarning("The Litmus Chaos Probe has settings without effect",
+			"The probe \""+probe.Name+"\" sets "+strings.Join(ignored, ", ")+", which the agent of Litmus ignores. "+
+				"Terraform does not manage them, and removes them the next time it updates the probe.")
+	}
+
 	m.Timeout = types.StringValue(settings.Timeout)
 	m.Interval = types.StringValue(settings.Interval)
 	m.Attempts = numberOrNull(cmp.Or(settings.Attempts, settings.Retries)) // as the agent does
@@ -608,10 +680,10 @@ func withoutEmpty(value any) any {
 	return value
 }
 
-type durationValidator struct{}
+type durationValidator struct{ min time.Duration }
 
-func (durationValidator) Description(context.Context) string {
-	return "must be a duration with a unit, such as 500ms, 5s or 1m"
+func (v durationValidator) Description(context.Context) string {
+	return "must be a duration of at least " + v.min.String() + " with a unit, such as 500ms, 5s or 1m"
 }
 
 func (v durationValidator) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
@@ -620,25 +692,46 @@ func (v durationValidator) ValidateString(ctx context.Context, req validator.Str
 	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
 		return
 	}
-	if duration, err := time.ParseDuration(req.ConfigValue.ValueString()); err != nil || duration < 0 {
+	if duration, err := time.ParseDuration(req.ConfigValue.ValueString()); err != nil || duration < v.min {
 		resp.Diagnostics.AddAttributeError(req.Path, "Invalid duration", "It "+v.Description(ctx)+", got: "+req.ConfigValue.String())
 	}
 }
 
-type jsonObjectValidator struct{}
+type sourceValidator struct{}
 
-func (jsonObjectValidator) Description(context.Context) string { return "must be a JSON object" }
-
-func (v jsonObjectValidator) MarkdownDescription(ctx context.Context) string {
-	return v.Description(ctx)
+func (sourceValidator) Description(context.Context) string {
+	return "must be a JSON object with an image"
 }
 
-func (v jsonObjectValidator) ValidateString(ctx context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+func (v sourceValidator) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
+
+func (v sourceValidator) ValidateString(ctx context.Context, req validator.StringRequest, resp *validator.StringResponse) {
 	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
 		return
 	}
-	var object map[string]any
-	if err := json.Unmarshal([]byte(req.ConfigValue.ValueString()), &object); err != nil || object == nil {
-		resp.Diagnostics.AddAttributeError(req.Path, "Invalid JSON", "It "+v.Description(ctx)+".")
+	var source struct {
+		Image string `json:"image"`
+	}
+	if json.Unmarshal([]byte(req.ConfigValue.ValueString()), &source) != nil || source.Image == "" {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid source", "It "+v.Description(ctx)+".")
+	}
+}
+
+// shellVariable matches what a shell replaces between double quotes.
+var shellVariable = regexp.MustCompile(`(^|[^\\])\$[\w{(@*#?$!-]`)
+
+type shellVariableValidator struct{}
+
+func (shellVariableValidator) Description(context.Context) string {
+	return "must not have $ before a name or number, which the shell of the agent replaces. Write \\$ instead"
+}
+
+func (v shellVariableValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v shellVariableValidator) ValidateString(ctx context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if shellVariable.MatchString(req.ConfigValue.ValueString()) {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid query", "It "+v.Description(ctx)+".")
 	}
 }

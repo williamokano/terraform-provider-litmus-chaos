@@ -132,10 +132,23 @@ resource "litmus-chaos_probe" "test" {
   command = { command = "x", comparator = { type = "string", criteria = "==", value = "x" } }`, "Invalid criteria"),
 			invalid(`
   timeout = "5s"
-  command = { command = "x", source = "[]", comparator = { type = "int", criteria = "==", value = "1" } }`, "Invalid JSON"),
+  command = { command = "x", source = "{}", comparator = { type = "int", criteria = "==", value = "1" } }`, "Invalid source"),
 			invalid(`
   timeout = "5s"
   prometheus = { endpoint = "x", criteria = "==", value = "1" }`, `one\s+\(and\s+only\s+one\)`),
+			invalid(`timeout = "0s"`+prometheus, "Invalid duration"),
+			invalid(`
+  timeout = "5s"
+  http = { url = "http://x", criteria = "!=", response_code = "200,201" }`, "Invalid response_code"),
+			invalid(`
+  timeout = "5s"
+  command = { command = "x", comparator = { type = "string", criteria = "contains", value = "a,b" } }`, "Invalid value"),
+			invalid(`
+  timeout = "5s"
+  prometheus = { endpoint = "x", query = "up", criteria = "<", value = "10%" }`, "Invalid value"),
+			invalid(`
+  timeout = "5s"
+  prometheus = { endpoint = "x", query = "label_replace(up, 'a', '$1', 'b', '(.*)')", criteria = "<", value = "1" }`, "Invalid query"),
 			{
 				Config: config(get),
 				Check:  inLitmus(litmus.ProbeTypeHTTP, func(p *litmus.Probe) bool { return p.HTTP.Method.Get != nil && p.HTTP.Attempts == 0 }),
@@ -335,6 +348,61 @@ func TestIgnoredSource(t *testing.T) {
 		if diags.HasError() || !strings.Contains(got, "all of: envv.") || strings.Contains(got, "secret") {
 			t.Errorf("diagnostics = %v", got)
 		}
+	}
+}
+
+func TestExpectedValues(t *testing.T) {
+	tests := []struct {
+		kind, criteria, value string
+		want                  bool
+	}{
+		{"string", "contains", "a b", true},
+		{"string", "contains", "a,b", false},
+		{"string", "matches", "^a{1,3}$", false},
+		{"string", "equal", "", true},
+		{"string", "oneOf", "a,b", true},
+		{"string", "oneOf", "a", false},
+		{"int", "==", "200", true},
+		{"int", "==", "", false},
+		{"int", ">=", "0.5", false},
+		{"int", ">=", "200,299", false},
+		{"int", "oneOf", "0, 1", false},
+		{"int", "between", "200,299", true},
+		{"int", "between", "1,2,3", false},
+		{"float", "<=", "0.5", true},
+		{"float", ">=", "10%", false},
+	}
+	for _, test := range tests {
+		if err := checkExpected(test.kind, test.criteria, test.value); (err == nil) != test.want {
+			t.Errorf("%s %s %q: %v", test.kind, test.criteria, test.value, err)
+		}
+	}
+}
+
+func TestShellVariables(t *testing.T) {
+	for query, want := range map[string]bool{
+		`up{job=~'foo$'}`: true, `label_replace(up, 'a', '\$1', 'b', '(.*)')`: true, `up{job=~'(a|b)$'}`: true,
+		`label_replace(up, 'a', '$1', 'b', '(.*)')`: false, `$HOME`: false, `up{a='${b}'}`: false, `$(id)`: false,
+	} {
+		if got := !shellVariable.MatchString(query); got != want {
+			t.Errorf("%s: valid = %v", query, got)
+		}
+	}
+}
+
+// People who import a probe have to know what it does not do.
+func TestReadIgnoredSettings(t *testing.T) {
+	const probe = `{"name":"name","type":"k8sProbe","k8sProperties":{"probeTimeout":"1s","interval":"1s","attempt":1,"retry":2,` +
+		`"evaluationTimeout":"1s","version":"v1","resource":"pods","resourceNames":"db-0","operation":"present"}}`
+	r := &probeResource{client: fakeLitmus(t, map[string]answer{"listProbes": {body: `{"data":{"listProbes":[` + probe + `]}}`}})}
+	state := stateOf(t, r, probeResourceModel{
+		ProjectID: types.StringValue("project"), Name: types.StringValue("name"), Tags: types.SetValueMust(types.StringType, nil),
+	})
+	resp := fwresource.ReadResponse{State: state}
+	r.Read(t.Context(), fwresource.ReadRequest{State: state}, &resp)
+	if got := fmt.Sprint(resp.Diagnostics); resp.Diagnostics.HasError() ||
+		!strings.Contains(got, "sets the names of the resources, the evaluation timeout, the retries, which") {
+		t.Errorf("diagnostics = %v", got)
 	}
 }
 

@@ -79,7 +79,7 @@ Required:
 
 Optional:
 
-- `source` (String) JSON object that describes the pod to run the command in, such as `jsonencode({ image = "busybox" })`. Without it, the command runs in the pod of the fault.
+- `source` (String) JSON object that describes the pod to run the command in, such as `jsonencode({ image = "busybox" })`. It needs an `image`. Without it, the command runs in the pod of the fault.
 
 <a id="nestedatt--command--comparator"></a>
 ### Nested Schema for `command.comparator`
@@ -88,7 +88,7 @@ Required:
 
 - `criteria` (String) For numbers, one of `==`, `!=`, `>=`, `<=`, `>`, `<`, `oneOf`, `between`. For strings, one of `equal`, `notEqual`, `contains`, `matches`, `notMatches`, `oneOf`.
 - `type` (String) Type of the output: `string`, `int` or `float`.
-- `value` (String) Expected value. `oneOf` and `between` take values separated by commas, such as `1,2`.
+- `value` (String) Expected value. `oneOf` and `between` take several, separated by commas without spaces, and the others cannot have commas. For example, `1,2` with `oneOf`.
 
 
 
@@ -98,7 +98,7 @@ Required:
 Required:
 
 - `criteria` (String) How to compare the status: one of `==`, `!=`, `>=`, `<=`, `>`, `<`, `oneOf`, `between`.
-- `response_code` (String) Expected status, such as `200`. `oneOf` and `between` take values separated by commas, such as `200,201`.
+- `response_code` (String) Expected status, such as `200`. `oneOf` and `between` take several, separated by commas without spaces, and the others cannot have commas. For example, `200,201` with `oneOf`.
 - `url` (String) URL to request.
 
 Optional:
@@ -111,7 +111,7 @@ Optional:
 
 Required:
 
-- `operation` (String) One of `present`, `absent` and `delete`, which deletes every match and needs a selector.
+- `operation` (String) One of `present`, `absent` and `delete`, which deletes every match and needs a selector. It also needs `namespace`, except for resources without one.
 - `resource` (String) Plural name of the kind of resource, such as `deployments`.
 - `version` (String) API version of the resource, such as `v1`.
 
@@ -130,11 +130,11 @@ Required:
 
 - `criteria` (String) How to compare the result, which is always a number: one of `==`, `!=`, `>=`, `<=`, `>`, `<`, `oneOf`, `between`.
 - `endpoint` (String) URL of Prometheus.
-- `value` (String) Expected value. `oneOf` and `between` take values separated by commas, such as `0.5,1`.
+- `value` (String) Expected value. `oneOf` and `between` take several, separated by commas without spaces, and the others cannot have commas. For example, `0.5,1` with `between`.
 
 Optional:
 
-- `query` (String) Query to run. Use single quotes in it, such as `up{job='api'}`, because the agent runs it in a shell between double quotes.
+- `query` (String) Query to run. The agent runs it in a shell between double quotes, so use single quotes in it, such as `up{job='api'}`, and write `\$1` for `$1` and `\\\\` for `\\`.
 - `query_path` (String) File with the query, in the pod of the fault.
 
 ## Import
