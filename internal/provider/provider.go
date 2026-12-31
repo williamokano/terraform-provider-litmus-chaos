@@ -11,7 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
-	"github.com/williamokano/litmus-chaos-thin-client/pkg/client"
+	litmus "github.com/williamokano/litmus-chaos-thin-client"
 )
 
 // Ensure the implementation satisfies the expected interfaces.
@@ -56,7 +56,7 @@ func (p *litmusChaosProvider) Schema(_ context.Context, _ provider.SchemaRequest
 		Description: "Interact with Litmus Chaos Control Plane.",
 		Attributes: map[string]schema.Attribute{
 			"host": schema.StringAttribute{
-				Description: "URI for Litmus Chaos Control Plane. May also be provided via `LITMUS_CHAOS_HOST` environment variable.",
+				Description: "URL of the Litmus Chaos Control Plane, such as `https://litmus.example.com`. May also be provided via `LITMUS_CHAOS_HOST` environment variable.",
 				Optional:    true,
 			},
 			"username": schema.StringAttribute{
@@ -224,7 +224,7 @@ func (p *litmusChaosProvider) Configure(ctx context.Context, req provider.Config
 	tflog.Debug(ctx, "Creating Litmus Chaos client")
 
 	// Create a new Litmus Chaos client using the configuration values
-	litmusClient, err := client.NewClientFromCredentials(host, client.LitmusCredentials{
+	litmusClient, err := litmus.New(ctx, host, litmus.Credentials{
 		Username: username,
 		Password: password,
 		Token:    token,
