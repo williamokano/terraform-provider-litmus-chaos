@@ -1,0 +1,65 @@
+name: Release
+
+# Run it by hand. semantic-release picks the version from the commit messages, tags it
+# and creates the GitHub release; GoReleaser then adds the signed binaries, which the
+# Terraform Registry publishes.
+#
+# If the binaries fail after the tag was created, run it again with that tag.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build again, such as v0.3.0. Empty for a new release.
+        required: false
+
+concurrency: release
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          fetch-depth: 0 # both tools read the whole history
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: ${{ !inputs.tag }}
+        with:
+          node-version: 26
+      - if: ${{ !inputs.tag }}
+        run: npx --yes semantic-release@26
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Find the tag
+        id: tag
+        run: |
+          git fetch --tags --force
+          echo "name=$(git tag --points-at HEAD --list 'v*' --sort=-v:refname | head -n 1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.tag.outputs.name
+        with:
+          go-version-file: go.mod
+          cache: false # nothing cached should end up in a release
+      - uses: crazy-max/ghaction-import-gpg@a5df6135843fedd691afbe38f541d68ee155b7fb # v7.1.0
+        if: steps.tag.outputs.name
+        id: gpg
+        with:
+          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
+          passphrase: ${{ secrets.PASSPHRASE }}
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        if: steps.tag.outputs.name
+        with:
+          version: "~> v2"
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GORELEASER_CURRENT_TAG: ${{ steps.tag.outputs.name }}
+          GPG_FINGERPRINT: ${{ steps.gpg.outputs.fingerprint }}
