@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -270,14 +271,22 @@ func TestReadRepeatedTags(t *testing.T) {
 
 // The answer to a creation can be lost, for example in a timeout of a proxy.
 func TestCreateWithLostAnswer(t *testing.T) {
+	lost := answer{status: http.StatusGatewayTimeout}
+	refused := answer{body: `{"errors":[{"message":"permission_denied"}]}`}
+	chosen := types.StringValue("mine")
 	tests := map[string]struct {
 		id        types.String
-		created   bool
+		create    answer
+		find      func(id string) answer
 		wantState bool
+		wantError bool
 	}{
-		"generated ID, created":     {types.StringUnknown(), true, true},
-		"generated ID, not created": {types.StringUnknown(), false, false},
-		"chosen ID":                 {types.StringValue("mine"), true, false}, // it may be of someone else
+		"created":                  {types.StringUnknown(), lost, func(id string) answer { return environmentList(id) }, true, false},
+		"not there yet":            {types.StringUnknown(), lost, func(string) answer { return environmentList() }, true, true},
+		"cannot tell":              {types.StringUnknown(), lost, func(string) answer { return lost }, true, true},
+		"refused":                  {types.StringUnknown(), refused, nil, false, true},
+		"chosen ID":                {chosen, lost, nil, false, true}, // it may be of someone else
+		"chosen ID, already taken": {chosen, answer{body: `{"errors":[{"message":"E11000 duplicate key"}]}`}, nil, false, true},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -292,16 +301,16 @@ func TestCreateWithLostAnswer(t *testing.T) {
 				if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 					t.Error(err)
 				}
+				answer := test.create
 				if strings.Contains(body.Query, "createEnvironment") {
 					id = body.Variables.Request.EnvironmentID
-					w.WriteHeader(http.StatusGatewayTimeout)
-					return
+				} else if test.find != nil {
+					answer = test.find(id)
+				} else {
+					t.Error("looked for an environment that may not be its own")
 				}
-				list := environmentList()
-				if test.created {
-					list = environmentList(id)
-				}
-				_, _ = w.Write([]byte(list.body))
+				w.WriteHeader(cmp.Or(answer.status, http.StatusOK))
+				_, _ = w.Write([]byte(answer.body))
 			}))
 			defer server.Close()
 			client, err := litmus.New(t.Context(), server.URL, litmus.Credentials{Token: "token"})
@@ -318,11 +327,17 @@ func TestCreateWithLostAnswer(t *testing.T) {
 
 			resp := fwresource.CreateResponse{State: state}
 			r.Create(t.Context(), fwresource.CreateRequest{Plan: plan}, &resp)
-			if resp.State.Raw.IsNull() == test.wantState || resp.Diagnostics.HasError() == test.wantState {
+			if resp.State.Raw.IsNull() == test.wantState || resp.Diagnostics.HasError() != test.wantError {
 				t.Fatalf("state = %v, %v", resp.State.Raw, resp.Diagnostics)
 			}
-			if !test.wantState && !strings.Contains(fmt.Sprint(resp.Diagnostics), id) {
+			if test.wantError && !strings.Contains(fmt.Sprint(resp.Diagnostics), id) {
 				t.Errorf("the error does not say the ID: %v", resp.Diagnostics)
+			}
+			if test.wantState {
+				var got types.String
+				if diags := resp.State.GetAttribute(t.Context(), path.Root("id"), &got); diags.HasError() || got.ValueString() != id {
+					t.Errorf("ID in the state = %v, want %s, %v", got, id, diags)
+				}
 			}
 		})
 	}

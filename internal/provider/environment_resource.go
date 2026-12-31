@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -128,9 +130,15 @@ func (r *environmentResource) Create(ctx context.Context, req resource.CreateReq
 		Description: plan.Description.ValueString(),
 		Tags:        tags,
 	})
-	if err != nil && plan.ID.ValueString() == "" {
-		// Litmus may have created it even if the answer was lost. Nobody else has this ID.
-		environment = r.findCreated(ctx, plan.ProjectID.ValueString(), id)
+	generated := plan.ID.ValueString() == ""
+	if err != nil && generated && !isRejected(err) {
+		// Litmus may have created it, or still be doing so. Nobody else has this ID.
+		if environment = r.findCreated(ctx, plan.ProjectID.ValueString(), id); environment == nil {
+			// With an error, Terraform marks it as tainted: the next apply forgets it if it
+			// does not exist, and replaces it if it does.
+			plan.ID = types.StringValue(id)
+			resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+		}
 	}
 	if environment == nil {
 		detail := "Could not create the environment with ID \"" + id + "\": " + err.Error()
@@ -146,8 +154,15 @@ func (r *environmentResource) Create(ctx context.Context, req resource.CreateReq
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
+// isRejected reports whether Litmus itself refused a GraphQL request, unlike a failure on
+// the way, which says nothing about whether the request was carried out.
+func isRejected(err error) bool {
+	apiErr, ok := errors.AsType[*litmus.APIError](err)
+	return ok && apiErr.StatusCode == http.StatusOK
+}
+
 // findCreated looks for an environment after failing to create it. It returns nil if it is not
-// there. It also works when Terraform was interrupted.
+// there, or not yet. It also works when Terraform was interrupted.
 func (r *environmentResource) findCreated(ctx context.Context, projectID, id string) *litmus.Environment {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
@@ -228,6 +243,8 @@ func (r *environmentResource) Update(ctx context.Context, req resource.UpdateReq
 		environment, err = r.find(ctx, plan.ProjectID.ValueString(), plan.ID.ValueString())
 		if err == nil && environment == nil {
 			err = errors.New("it was deleted outside Terraform. Apply again to create it")
+		} else if err != nil {
+			err = fmt.Errorf("the change was accepted, but it could not be confirmed: %w", err)
 		}
 	}
 	if err != nil {
@@ -271,16 +288,17 @@ func (r *environmentResource) ImportState(ctx context.Context, req resource.Impo
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), id)...)
 }
 
-// isLeftBehind reports whether the project of an environment was deleted. Litmus keeps the
-// environment then, but nobody can reach it anymore, so all there is left is to warn.
+// isLeftBehind reports whether the project of an environment does not exist. If it was
+// deleted first, Litmus keeps the environment, but nobody can reach it anymore, so all
+// there is left is to warn.
 func (r *environmentResource) isLeftBehind(ctx context.Context, state environmentResourceModel, diags *diag.Diagnostics) bool {
 	if !isProjectGone(ctx, r.client, state.ProjectID.ValueString()) {
 		return false
 	}
 	diags.AddWarning(
-		"Litmus Chaos Environment left behind",
-		"The project of the environment with ID \""+state.ID.ValueString()+"\" was deleted before it. "+
-			"Litmus keeps such environments out of reach, so that ID cannot be used again.",
+		"Litmus Chaos Project does not exist",
+		"There is no project with ID \""+state.ProjectID.ValueString()+"\". If it was deleted before its environment with ID \""+
+			state.ID.ValueString()+"\", Litmus keeps that environment out of reach, and its ID stays taken.",
 	)
 	return true
 }
