@@ -284,7 +284,8 @@ func TestCreateWithLostAnswer(t *testing.T) {
 		"created":                  {types.StringUnknown(), lost, func(id string) answer { return environmentList(id) }, true, false},
 		"not there yet":            {types.StringUnknown(), lost, func(string) answer { return environmentList() }, true, true},
 		"cannot tell":              {types.StringUnknown(), lost, func(string) answer { return lost }, true, true},
-		"refused":                  {types.StringUnknown(), refused, nil, false, true},
+		"refused":                  {types.StringUnknown(), refused, func(string) answer { return refused }, false, true},
+		"error, but created":       {types.StringUnknown(), refused, func(id string) answer { return environmentList(id) }, true, false},
 		"chosen ID":                {chosen, lost, nil, false, true}, // it may be of someone else
 		"chosen ID, already taken": {chosen, answer{body: `{"errors":[{"message":"E11000 duplicate key"}]}`}, nil, false, true},
 	}

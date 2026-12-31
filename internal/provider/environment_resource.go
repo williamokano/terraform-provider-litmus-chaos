@@ -131,9 +131,10 @@ func (r *environmentResource) Create(ctx context.Context, req resource.CreateReq
 		Tags:        tags,
 	})
 	generated := plan.ID.ValueString() == ""
-	if err != nil && generated && !isRejected(err) {
+	if err != nil && generated {
 		// Litmus may have created it, or still be doing so. Nobody else has this ID.
-		if environment = r.findCreated(ctx, plan.ProjectID.ValueString(), id); environment == nil {
+		environment = r.findCreated(ctx, plan.ProjectID.ValueString(), id)
+		if environment == nil && !isRejected(err) {
 			// With an error, Terraform marks it as tainted: the next apply forgets it if it
 			// does not exist, and replaces it if it does.
 			plan.ID = types.StringValue(id)
@@ -154,8 +155,9 @@ func (r *environmentResource) Create(ctx context.Context, req resource.CreateReq
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-// isRejected reports whether Litmus itself refused a GraphQL request, unlike a failure on
-// the way, which says nothing about whether the request was carried out.
+// isRejected reports whether Litmus itself answered a GraphQL request with an error, unlike
+// a failure on the way. It usually means that nothing was created, but not if the error is
+// of its database.
 func isRejected(err error) bool {
 	apiErr, ok := errors.AsType[*litmus.APIError](err)
 	return ok && apiErr.StatusCode == http.StatusOK
