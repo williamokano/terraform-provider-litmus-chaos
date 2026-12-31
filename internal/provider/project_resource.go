@@ -3,12 +3,20 @@ package provider
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	litmus "github.com/williamokano/litmus-chaos-thin-client"
 )
@@ -18,6 +26,7 @@ var (
 	_ resource.Resource                = &projectResource{}
 	_ resource.ResourceWithConfigure   = &projectResource{}
 	_ resource.ResourceWithImportState = &projectResource{}
+	_ resource.ResourceWithModifyPlan  = &projectResource{}
 )
 
 // projectResource is the resource implementation.
@@ -28,6 +37,8 @@ type projectResource struct {
 type projectResourceModel struct {
 	ID          types.String `tfsdk:"id"`
 	Name        types.String `tfsdk:"name"`
+	Description types.String `tfsdk:"description"`
+	Tags        types.Set    `tfsdk:"tags"`
 	LastUpdated types.String `tfsdk:"last_updated"`
 }
 
@@ -64,12 +75,57 @@ func (r *projectResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Description: "Name of the project. It has to be unique in the control plane.",
 				Required:    true,
 			},
+			"description": schema.StringAttribute{
+				Description: "Description of the project. Litmus cannot change it later, so that is an error. " +
+					"Without it, Terraform accepts the one the project has.",
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"tags": schema.SetAttribute{
+				Description: "Tags of the project. Litmus cannot change them later, so that is an error. " +
+					"Without them, Terraform accepts the ones the project has.",
+				ElementType:   types.StringType,
+				Optional:      true,
+				Computed:      true,
+				Validators:    []validator.Set{setvalidator.NoNullValues(), setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
+				PlanModifiers: []planmodifier.Set{setplanmodifier.UseStateForUnknown()},
+			},
 			"last_updated": schema.StringAttribute{
 				Description: "When Terraform last created, updated or imported the project.",
 				Computed:    true,
 			},
 		},
 	}
+}
+
+// ModifyPlan refuses, while planning, the changes that Litmus cannot make.
+func (r *projectResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return // creating or destroying
+	}
+	var plan, state projectResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	refuseFixedChanges(plan, state, &resp.Diagnostics)
+}
+
+// refuseFixedChanges adds an error for each known value that differs from the one in the
+// state and that Litmus only accepts when it creates a project. Creating it again to change
+// them would delete everything in it.
+func refuseFixedChanges(plan, state projectResourceModel, diags *diag.Diagnostics) {
+	refuse := func(name string, planned, current attr.Value) {
+		if planned.IsUnknown() || planned.Equal(current) {
+			return
+		}
+		diags.AddAttributeError(path.Root(name), "Litmus cannot change the "+name+" of a project",
+			"It is "+current.String()+" since the project was created. Use that value, or leave \""+name+"\" out to accept it.")
+	}
+	refuse("description", plan.Description, state.Description)
+	refuse("tags", plan.Tags, state.Tags)
 }
 
 // Create creates the resource and sets the initial Terraform state.
@@ -82,7 +138,14 @@ func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest
 		return
 	}
 
-	project, err := r.client.CreateProject(ctx, litmus.CreateProjectRequest{Name: plan.Name.ValueString()})
+	request := litmus.CreateProjectRequest{Name: plan.Name.ValueString(), Description: plan.Description.ValueString()}
+	if !plan.Tags.IsUnknown() {
+		resp.Diagnostics.Append(plan.Tags.ElementsAs(ctx, &request.Tags, false)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+	}
+	project, err := r.client.CreateProject(ctx, request)
 	if err != nil {
 		resp.Diagnostics.AddError(
 			"Error creating project",
@@ -91,7 +154,7 @@ func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest
 		return
 	}
 
-	plan.ID = types.StringValue(project.ID)
+	resp.Diagnostics.Append(plan.set(ctx, project)...)
 	plan.LastUpdated = types.StringValue(time.Now().Format(time.RFC850))
 
 	// Set the state to populate all the data
@@ -120,8 +183,7 @@ func (r *projectResource) Read(ctx context.Context, req resource.ReadRequest, re
 		return
 	}
 
-	state.ID = types.StringValue(project.ID)
-	state.Name = types.StringValue(project.Name)
+	resp.Diagnostics.Append(state.set(ctx, project)...)
 
 	// Set refreshed state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
@@ -129,9 +191,14 @@ func (r *projectResource) Read(ctx context.Context, req resource.ReadRequest, re
 
 // Update updates the resource and sets the updated Terraform state on success.
 func (r *projectResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var plan projectResourceModel
-	diags := req.Plan.Get(ctx, &plan)
-	resp.Diagnostics.Append(diags...)
+	var plan, state projectResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	// Values that were unknown while planning are known now.
+	refuseFixedChanges(plan, state, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -145,6 +212,18 @@ func (r *projectResource) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 
+	// They are unknown if the state is of a version of the provider without them.
+	if plan.Description.IsUnknown() || plan.Tags.IsUnknown() {
+		project, err := r.client.GetProject(ctx, plan.ID.ValueString())
+		if err != nil {
+			resp.Diagnostics.AddError(
+				"Error updating Litmus Chaos Project Name",
+				"The project was renamed, but it could not be read again: "+err.Error(),
+			)
+			return
+		}
+		resp.Diagnostics.Append(plan.set(ctx, project)...)
+	}
 	plan.LastUpdated = types.StringValue(time.Now().Format(time.RFC850))
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
@@ -180,6 +259,22 @@ func isProjectGone(ctx context.Context, client *litmus.Client, id string) bool {
 	return errors.Is(err, litmus.ErrNotFound)
 }
 
+func (m *projectResourceModel) set(ctx context.Context, project *litmus.Project) diag.Diagnostics {
+	var diags diag.Diagnostics
+	m.ID = types.StringValue(project.ID)
+	m.Name = types.StringValue(project.Name)
+	m.Description = types.StringValue(project.Description)
+	m.Tags, diags = tagSet(ctx, project.Tags)
+	return diags
+}
+
+// tagSet returns the set of some tags. Litmus accepts repeated ones, and sets do not.
+func tagSet(ctx context.Context, tags []string) (types.Set, diag.Diagnostics) {
+	tags = append([]string{}, tags...)
+	slices.Sort(tags)
+	return types.SetValueFrom(ctx, types.StringType, slices.Compact(tags))
+}
+
 // ImportState imports the resource to the Terraform state.
 func (r *projectResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	var plan projectResourceModel
@@ -193,8 +288,7 @@ func (r *projectResource) ImportState(ctx context.Context, req resource.ImportSt
 		return
 	}
 
-	plan.ID = types.StringValue(project.ID)
-	plan.Name = types.StringValue(project.Name)
+	resp.Diagnostics.Append(plan.set(ctx, project)...)
 	plan.LastUpdated = types.StringValue(time.Now().Format(time.RFC850))
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)

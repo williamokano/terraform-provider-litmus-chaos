@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 
@@ -313,14 +312,10 @@ func (m *environmentResourceModel) tags(ctx context.Context, diags *diag.Diagnos
 }
 
 func (m *environmentResourceModel) set(ctx context.Context, environment *litmus.Environment) diag.Diagnostics {
-	// Litmus accepts repeated tags, and sets do not.
-	tags := append([]string{}, environment.Tags...)
-	slices.Sort(tags)
-	tags = slices.Compact(tags)
 	var diags diag.Diagnostics
 	m.Name = types.StringValue(environment.Name)
 	m.Type = types.StringValue(string(environment.Type))
 	m.Description = types.StringValue(environment.Description)
-	m.Tags, diags = types.SetValueFrom(ctx, types.StringType, tags)
+	m.Tags, diags = tagSet(ctx, environment.Tags)
 	return diags
 }
