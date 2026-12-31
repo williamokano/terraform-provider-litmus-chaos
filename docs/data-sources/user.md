@@ -3,19 +3,19 @@
 page_title: "litmus-chaos_user Data Source - terraform-provider-litmus-chaos"
 subcategory: ""
 description: |-
-  
+  Looks up a user by username. Admins can look up anyone; other users, only themselves.
 ---
 
 # litmus-chaos_user (Data Source)
 
-
+Looks up a user by username. Admins can look up anyone; other users, only themselves.
 
 ## Example Usage
 
 ```terraform
-# Reads a user
-data "litmus-chaos_user" "user_foo" {
-  username = "foo.bar@fakecompany.net"
+# Look up a user by username
+data "litmus-chaos_user" "jane" {
+  username = "jane.doe"
 }
 ```
 
@@ -24,11 +24,11 @@ data "litmus-chaos_user" "user_foo" {
 
 ### Required
 
-- `username` (String) User username
+- `username` (String) Username to look up.
 
 ### Read-Only
 
-- `email` (String) User email
-- `id` (String) User ID
-- `name` (String) User name
-- `role` (String) User role
+- `email` (String) Email of the user. Null when the user has none.
+- `id` (String) ID of the user.
+- `name` (String) Display name of the user.
+- `role` (String) Role of the user in the control plane: `admin` or `user`.

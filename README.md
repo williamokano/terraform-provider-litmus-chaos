@@ -11,14 +11,18 @@ Published on the [Terraform Registry](https://registry.terraform.io/providers/wi
 
 | Type        | Name                   | What it does                                       |
 |-------------|------------------------|----------------------------------------------------|
-| Resource    | `litmus-chaos_project` | Create, rename, and import projects                |
+| Resource    | `litmus-chaos_project` | Create, rename, import, and delete projects        |
 | Data source | `litmus-chaos_user`    | Look up a user's ID, name, email, and role by username |
 
 Environments and chaos experiments are not supported yet.
 
-> **Destroying a project does not delete it.** The provider does not implement project
-> deletion, so `terraform destroy` only removes the project from the Terraform
-> state. It stays in Litmus.
+It is tested with Litmus 3.33.0. Versions 0.2.0 and older cannot manage projects on
+Litmus 3.
+
+> **Destroying a project deletes it from Litmus**, for good, since version 0.3.0. Older
+> versions only removed it from the Terraform state. It needs Litmus 3.10.0 or later. To
+> keep a project, use `terraform state rm` instead. Litmus leaves the environments of a
+> deleted project behind, so delete them first.
 
 ## Usage
 
@@ -27,7 +31,7 @@ terraform {
   required_providers {
     litmus-chaos = {
       source  = "williamokano/litmus-chaos"
-      version = "~> 0.2"
+      version = "~> 0.3"
     }
   }
 }
@@ -82,18 +86,26 @@ which can be used without Terraform.
 
 ## Development
 
-You need [Go](https://go.dev/doc/install) 1.21.3 or later and
-[Terraform](https://developer.hashicorp.com/terraform/install).
+You need [Go](https://go.dev/doc/install) 1.27 or later,
+[Terraform](https://developer.hashicorp.com/terraform/install), and Docker for the
+acceptance tests.
 
 ```shell
-go build ./...      # build
-go generate ./...   # format the examples and regenerate docs/
-make testacc        # acceptance tests
+make build     # build
+make generate  # format the examples and regenerate docs/
+make lint      # golangci-lint
+make test      # unit tests
+make up        # local Litmus on http://localhost:1337
+make testacc   # every test, against that Litmus
+make down      # stop it and delete its data
 ```
 
-The acceptance tests create real projects. They expect a Litmus control plane at
-`http://localhost:1337` and a valid token, both set in
-`internal/provider/provider_test.go`. They do not run in CI yet.
+To test against another Litmus, set `LITMUS_CHAOS_HOST` and the credentials as in
+[Configuration](#configuration). The tests create and delete projects, and create a user
+that Litmus cannot delete.
+
+Releases are cut by running the *Release* workflow, which picks the version from the
+commit messages.
 
 ## License
 
