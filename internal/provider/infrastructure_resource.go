@@ -1,7 +1,10 @@
 package provider
 
 import (
+	"cmp"
 	"context"
+	"errors"
+	"io"
 	"maps"
 	"regexp"
 	"slices"
@@ -11,11 +14,14 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
-	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/mapplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
@@ -24,13 +30,13 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	litmus "github.com/williamokano/litmus-chaos-thin-client"
+	"go.yaml.in/yaml/v3"
 )
 
 var (
 	_ resource.Resource                = &infrastructureResource{}
 	_ resource.ResourceWithConfigure   = &infrastructureResource{}
 	_ resource.ResourceWithImportState = &infrastructureResource{}
-	_ resource.ResourceWithModifyPlan  = &infrastructureResource{}
 )
 
 type infrastructureResource struct {
@@ -89,7 +95,8 @@ func (r *infrastructureResource) Schema(_ context.Context, _ resource.SchemaRequ
 		Description: "Registers an infrastructure: a Kubernetes cluster, or a namespace of one, where an agent runs experiments. " +
 			"Litmus cannot change infrastructures, so any change replaces it, and the new agent has to be installed again. " +
 			"This only registers it. Apply `manifest` to the cluster to install the agent, and delete what it created to remove " +
-			"the agent, because destroying this resource leaves it in the cluster. " +
+			"the agent, because destroying this resource leaves it in the cluster. An agent that is already there only notices " +
+			"the manifest of a replacement after `kubectl rollout restart deployment subscriber event-tracker` in its namespace. " +
 			"The state holds the credentials of the agent, so keep it safe.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -141,7 +148,8 @@ func (r *infrastructureResource) Schema(_ context.Context, _ resource.SchemaRequ
 				PlanModifiers: []planmodifier.Set{setplanmodifier.RequiresReplace()},
 			},
 			"platform_name": schema.StringAttribute{
-				Description:   "Where the cluster runs, such as `AWS`. Only informative. `Others` by default.",
+				Description: "Where the cluster runs, such as `AWS`. Only informative. `Others` by default, " +
+					"while the web UI of Litmus uses `Kubernetes`.",
 				Optional:      true,
 				Computed:      true,
 				Default:       stringdefault.StaticString("Others"),
@@ -164,30 +172,41 @@ func (r *infrastructureResource) Schema(_ context.Context, _ resource.SchemaRequ
 				Validators:    notEmpty,
 				PlanModifiers: replace,
 			},
-			// ModifyPlan replaces the infrastructure when any of the following changes.
 			"namespace_exists": schema.BoolAttribute{
 				Description: "Whether the namespace already exists, so that the manifest does not create it. `false` by default. " +
 					"With the `namespace` scope, the manifest never does.",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplaceIf(
+					func(ctx context.Context, req planmodifier.BoolRequest, resp *boolplanmodifier.RequiresReplaceIfFuncResponse) {
+						var scope types.String
+						resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("scope"), &scope)...)
+						resp.RequiresReplace = scope.ValueString() != string(litmus.InfrastructureScopeNamespace)
+					},
+					"Replaces it, except with the namespace scope, where it changes nothing.",
+					"Replaces it, except with the `namespace` scope, where it changes nothing.",
+				)},
 			},
 			"service_account_exists": schema.BoolAttribute{
-				Description: "Whether the service account already exists, so that the manifest does not create it. `false` by default.",
-				Optional:    true,
-				Computed:    true,
-				Default:     booldefault.StaticBool(false),
+				Description:   "Whether the service account already exists, so that the manifest does not create it. `false` by default.",
+				Optional:      true,
+				Computed:      true,
+				Default:       booldefault.StaticBool(false),
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplace()},
 			},
 			"skip_tls_verify": schema.BoolAttribute{
-				Description: "Whether the agent accepts any certificate of Litmus. `false` by default.",
-				Optional:    true,
-				Computed:    true,
-				Default:     booldefault.StaticBool(false),
+				Description:   "Whether the agent accepts any certificate of Litmus. `false` by default.",
+				Optional:      true,
+				Computed:      true,
+				Default:       booldefault.StaticBool(false),
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.RequiresReplace()},
 			},
 			"node_selector": schema.MapAttribute{
-				Description: "Labels of the nodes where the agent can run.",
-				ElementType: types.StringType,
-				Optional:    true,
+				Description:   "Labels of the nodes where the agent can run.",
+				ElementType:   types.StringType,
+				Optional:      true,
+				PlanModifiers: []planmodifier.Map{mapplanmodifier.RequiresReplace()},
 				Validators: []validator.Map{
 					mapvalidator.SizeAtLeast(1),
 					mapvalidator.NoNullValues(),
@@ -196,9 +215,10 @@ func (r *infrastructureResource) Schema(_ context.Context, _ resource.SchemaRequ
 				},
 			},
 			"tolerations": schema.ListNestedAttribute{
-				Description: "Taints of the nodes that the agent tolerates, as in the specification of a pod.",
-				Optional:    true,
-				Validators:  []validator.List{listvalidator.SizeAtLeast(1), listvalidator.NoNullValues()},
+				Description:   "Taints of the nodes that the agent tolerates, as in the specification of a pod.",
+				Optional:      true,
+				Validators:    []validator.List{listvalidator.SizeAtLeast(1), listvalidator.NoNullValues()},
+				PlanModifiers: []planmodifier.List{listplanmodifier.RequiresReplace()},
 				NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
 					"key":      schema.StringAttribute{Description: "Key of the taint.", Optional: true},
 					"operator": schema.StringAttribute{Description: "How to compare the value, such as `Equal` or `Exists`.", Optional: true},
@@ -212,46 +232,22 @@ func (r *infrastructureResource) Schema(_ context.Context, _ resource.SchemaRequ
 				}},
 			},
 			"access_key": schema.StringAttribute{
-				Description: "Key for the first connection of the agent, to install it without `manifest`. " +
-					"Litmus then gives the agent another key, which is not stored here.",
+				Description: "Key of the agent when it was registered or imported, to install it without `manifest`. " +
+					"Litmus gives the agent another one when it first connects, which is not stored here.",
 				Computed:      true,
 				Sensitive:     true,
 				PlanModifiers: keep,
 			},
 			"manifest": schema.StringAttribute{
-				Description: "YAML that installs the agent, for `kubectl apply`. It is the one from when it was registered or imported. " +
+				Description: "YAML that installs the agent, for `kubectl apply`, from when it was registered or imported. " +
+					"Do not apply it again after the agent connects: it has the first key, and the agent would not connect after its next restart. " +
+					"To get a current one, remove this resource from the state and import it. " +
 					"The agent connects to the address in `CHAOS_GRAPH_QL_ENDPOINT` of the Litmus server or, if that is empty, to the `host` of the provider.",
 				Computed:      true,
 				Sensitive:     true,
 				PlanModifiers: keep,
 			},
 		},
-	}
-}
-
-// ModifyPlan replaces the infrastructure when something changes that Litmus does not tell
-// when reading it. After an import nobody knows its value, so the one in the configuration
-// is accepted instead.
-func (r *infrastructureResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
-		return // creating or destroying
-	}
-	var plan, state infrastructureResourceModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if resp.Diagnostics.HasError() || state.NamespaceExists.IsNull() {
-		return
-	}
-	for name, values := range map[string][2]attr.Value{
-		"namespace_exists":       {plan.NamespaceExists, state.NamespaceExists},
-		"service_account_exists": {plan.ServiceAccountExists, state.ServiceAccountExists},
-		"skip_tls_verify":        {plan.SkipTLSVerify, state.SkipTLSVerify},
-		"node_selector":          {plan.NodeSelector, state.NodeSelector},
-		"tolerations":            {plan.Tolerations, state.Tolerations},
-	} {
-		if !values[0].Equal(values[1]) {
-			resp.RequiresReplace = append(resp.RequiresReplace, path.Root(name))
-		}
 	}
 }
 
@@ -296,8 +292,9 @@ func (r *infrastructureResource) Create(ctx context.Context, req resource.Create
 	registration, err := r.client.RegisterInfrastructure(ctx, plan.ProjectID.ValueString(), request)
 	if err != nil {
 		detail := "Could not register the infrastructure: " + err.Error()
-		if !isRejected(err) {
-			// Names are not unique, so there is no way to tell which one it would be.
+		// Any other error may come after it was saved. Names are not unique, so there is no
+		// way to tell which one it would be.
+		if !strings.Contains(err.Error(), "Invalid EnvironmentID") && !strings.Contains(err.Error(), "permission_denied") {
 			detail += "\n\nLitmus may have registered it anyway. If so, delete it there, or import it."
 		}
 		resp.Diagnostics.AddError("Error creating Litmus Chaos Infrastructure", detail)
@@ -318,6 +315,9 @@ func (r *infrastructureResource) Read(ctx context.Context, req resource.ReadRequ
 
 	const summary = "Error reading Litmus Chaos Infrastructure"
 	infrastructure, err := r.find(ctx, state)
+	if err != nil && r.isLeftBehind(ctx, state, &resp.Diagnostics) {
+		err = nil
+	}
 	if err != nil {
 		resp.Diagnostics.AddError(summary, "Could not read the infrastructure: "+err.Error())
 		return
@@ -332,8 +332,8 @@ func (r *infrastructureResource) Read(ctx context.Context, req resource.ReadRequ
 	state.Scope = types.StringValue(string(infrastructure.Scope))
 	state.Description = types.StringValue(infrastructure.Description)
 	state.PlatformName = types.StringValue(infrastructure.PlatformName)
-	state.Namespace = types.StringValue(infrastructure.Namespace)
-	state.ServiceAccount = types.StringValue(infrastructure.ServiceAccount)
+	state.Namespace = types.StringValue(cmp.Or(infrastructure.Namespace, "litmus")) // the default of Litmus
+	state.ServiceAccount = types.StringValue(cmp.Or(infrastructure.ServiceAccount, "litmus"))
 	tags, diags := tagSet(ctx, infrastructure.Tags)
 	resp.Diagnostics.Append(diags...)
 	state.Tags = tags
@@ -345,18 +345,20 @@ func (r *infrastructureResource) Read(ctx context.Context, req resource.ReadRequ
 			return
 		}
 		state.setManifest(manifest)
+		resp.Diagnostics.Append(state.setSettings(ctx, manifest)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
-// Update only happens after an import, to save what Litmus does not tell. See ModifyPlan.
+// Update only saves whether the namespace exists, when that changes nothing in Litmus. Any
+// other change replaces the infrastructure.
 func (r *infrastructureResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var plan infrastructureResourceModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	var exists types.Bool
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("namespace_exists"), &exists)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("namespace_exists"), exists)...)
 }
 
 func (r *infrastructureResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -368,6 +370,9 @@ func (r *infrastructureResource) Delete(ctx context.Context, req resource.Delete
 
 	if err := r.client.DeleteInfrastructure(ctx, state.ProjectID.ValueString(), state.ID.ValueString()); err != nil {
 		if infrastructure, findErr := r.find(ctx, state); findErr == nil && infrastructure == nil {
+			return
+		}
+		if r.isLeftBehind(ctx, state, &resp.Diagnostics) {
 			return
 		}
 		resp.Diagnostics.AddError("Error deleting Litmus Chaos Infrastructure", "Could not delete the infrastructure: "+err.Error())
@@ -393,9 +398,6 @@ func (r *infrastructureResource) ImportState(ctx context.Context, req resource.I
 func (r *infrastructureResource) find(ctx context.Context, m infrastructureResourceModel) (*litmus.Infrastructure, error) {
 	list, err := r.client.ListInfrastructures(ctx, m.ProjectID.ValueString(), litmus.ListInfrastructuresRequest{IDs: []string{m.ID.ValueString()}})
 	if err != nil {
-		if isProjectGone(ctx, r.client, m.ProjectID.ValueString()) {
-			return nil, nil
-		}
 		return nil, err
 	}
 	for _, infrastructure := range list.Infrastructures {
@@ -404,6 +406,20 @@ func (r *infrastructureResource) find(ctx context.Context, m infrastructureResou
 		}
 	}
 	return nil, nil
+}
+
+// isLeftBehind reports whether the project of an infrastructure does not exist. Nobody can
+// reach the infrastructure then, so all there is left is to warn about its agent.
+func (r *infrastructureResource) isLeftBehind(ctx context.Context, state infrastructureResourceModel, diags *diag.Diagnostics) bool {
+	if !isProjectGone(ctx, r.client, state.ProjectID.ValueString()) {
+		return false
+	}
+	diags.AddWarning(
+		"Litmus Chaos Project does not exist",
+		"There is no project with ID \""+state.ProjectID.ValueString()+"\", so its infrastructure with ID \""+state.ID.ValueString()+
+			"\" is out of reach. If its agent was installed in namespace \""+state.Namespace.ValueString()+"\" of a cluster, it is still there.",
+	)
+	return true
 }
 
 var accessKey = regexp.MustCompile(`(?m)^\s*ACCESS_KEY: "?([^"\s]+)`)
@@ -415,6 +431,103 @@ func (m *infrastructureResourceModel) setManifest(manifest string) {
 	if match := accessKey.FindStringSubmatch(manifest); match != nil {
 		m.AccessKey = types.StringValue(match[1])
 	}
+}
+
+// setSettings takes from the manifest the settings that Litmus does not tell otherwise.
+func (m *infrastructureResourceModel) setSettings(ctx context.Context, manifest string) diag.Diagnostics {
+	var diags diag.Diagnostics
+	type podSpec struct {
+		NodeSelector map[string]string `yaml:"nodeSelector"`
+		Tolerations  []struct {
+			Key      string `yaml:"key"`
+			Operator string `yaml:"operator"`
+			Value    string `yaml:"value"`
+			Effect   string `yaml:"effect"`
+			Seconds  *int32 `yaml:"tolerationSeconds"`
+		} `yaml:"tolerations"`
+	}
+	var (
+		agent                                   *podSpec
+		skipTLSVerify                           string
+		createsNamespace, createsServiceAccount bool
+	)
+	decoder := yaml.NewDecoder(strings.NewReader(manifest))
+	for {
+		var document yaml.Node
+		err := decoder.Decode(&document)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		var object struct {
+			Kind     string `yaml:"kind"`
+			Metadata struct {
+				Name string `yaml:"name"`
+			} `yaml:"metadata"`
+		}
+		if err == nil {
+			err = document.Decode(&object)
+		}
+		switch object.Kind + "/" + object.Metadata.Name {
+		case "Namespace/" + m.Namespace.ValueString():
+			createsNamespace = true
+		case "ServiceAccount/" + m.ServiceAccount.ValueString():
+			createsServiceAccount = true
+		case "ConfigMap/subscriber-config":
+			var config struct {
+				Data struct {
+					SkipTLSVerify string `yaml:"SKIP_SSL_VERIFY"`
+				} `yaml:"data"`
+			}
+			err = document.Decode(&config)
+			skipTLSVerify = config.Data.SkipTLSVerify
+		case "Deployment/subscriber":
+			var deployment struct {
+				Spec struct {
+					Template struct {
+						Spec podSpec `yaml:"spec"`
+					} `yaml:"template"`
+				} `yaml:"spec"`
+			}
+			err = document.Decode(&deployment)
+			agent = &deployment.Spec.Template.Spec
+		}
+		if err != nil {
+			diags.AddError("Error reading Litmus Chaos Infrastructure", "Could not understand the manifest: "+err.Error())
+			return diags
+		}
+	}
+	if agent == nil || skipTLSVerify == "" {
+		diags.AddError("Error reading Litmus Chaos Infrastructure", "The manifest does not have the settings of the agent.")
+		return diags
+	}
+
+	// With the namespace scope the manifest never creates it, so there is no way to tell.
+	m.NamespaceExists = types.BoolValue(!createsNamespace && m.Scope.ValueString() == string(litmus.InfrastructureScopeCluster))
+	m.ServiceAccountExists = types.BoolValue(!createsServiceAccount)
+	m.SkipTLSVerify = types.BoolValue(skipTLSVerify == "true")
+	if len(agent.NodeSelector) > 0 {
+		var d diag.Diagnostics
+		m.NodeSelector, d = types.MapValueFrom(ctx, types.StringType, agent.NodeSelector)
+		diags.Append(d...)
+	}
+	if len(agent.Tolerations) > 0 {
+		text := func(value string) types.String {
+			if value == "" {
+				return types.StringNull()
+			}
+			return types.StringValue(value)
+		}
+		var tolerations []tolerationModel
+		for _, t := range agent.Tolerations {
+			tolerations = append(tolerations, tolerationModel{
+				Key: text(t.Key), Operator: text(t.Operator), Value: text(t.Value), Effect: text(t.Effect), Seconds: types.Int32PointerValue(t.Seconds),
+			})
+		}
+		var d diag.Diagnostics
+		m.Tolerations, d = types.ListValueFrom(ctx, m.Tolerations.ElementType(ctx), tolerations)
+		diags.Append(d...)
+	}
+	return diags
 }
 
 // nodeSelector joins labels the way that Litmus wants them.

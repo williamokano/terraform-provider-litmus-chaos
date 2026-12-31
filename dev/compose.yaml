@@ -65,7 +65,7 @@ services:
       INFRA_COMPATIBLE_VERSIONS: '["${LITMUS_VERSION:-3.33.0}"]'
       # Agents find Litmus here from the cluster. See the DNS of k3s below.
       CHAOS_GRAPH_QL_ENDPOINT: http://proxy/api
-      # What the agent waits for before it connects, checked once a minute.
+      # What agents wait for before they connect. Nothing, to make the tests faster.
       INFRA_DEPLOYMENTS: "[]"
       DEFAULT_HUB_BRANCH_NAME: master
       REMOTE_HUB_MAX_SIZE: "5000000"

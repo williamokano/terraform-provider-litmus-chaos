@@ -3,12 +3,12 @@
 page_title: "litmus-chaos_infrastructure Resource - terraform-provider-litmus-chaos"
 subcategory: ""
 description: |-
-  Registers an infrastructure: a Kubernetes cluster, or a namespace of one, where an agent runs experiments. Litmus cannot change infrastructures, so any change replaces it, and the new agent has to be installed again. This only registers it. Apply manifest to the cluster to install the agent, and delete what it created to remove the agent, because destroying this resource leaves it in the cluster. The state holds the credentials of the agent, so keep it safe.
+  Registers an infrastructure: a Kubernetes cluster, or a namespace of one, where an agent runs experiments. Litmus cannot change infrastructures, so any change replaces it, and the new agent has to be installed again. This only registers it. Apply manifest to the cluster to install the agent, and delete what it created to remove the agent, because destroying this resource leaves it in the cluster. An agent that is already there only notices the manifest of a replacement after kubectl rollout restart deployment subscriber event-tracker in its namespace. The state holds the credentials of the agent, so keep it safe.
 ---
 
 # litmus-chaos_infrastructure (Resource)
 
-Registers an infrastructure: a Kubernetes cluster, or a namespace of one, where an agent runs experiments. Litmus cannot change infrastructures, so any change replaces it, and the new agent has to be installed again. This only registers it. Apply `manifest` to the cluster to install the agent, and delete what it created to remove the agent, because destroying this resource leaves it in the cluster. The state holds the credentials of the agent, so keep it safe.
+Registers an infrastructure: a Kubernetes cluster, or a namespace of one, where an agent runs experiments. Litmus cannot change infrastructures, so any change replaces it, and the new agent has to be installed again. This only registers it. Apply `manifest` to the cluster to install the agent, and delete what it created to remove the agent, because destroying this resource leaves it in the cluster. An agent that is already there only notices the manifest of a replacement after `kubectl rollout restart deployment subscriber event-tracker` in its namespace. The state holds the credentials of the agent, so keep it safe.
 
 ## Example Usage
 
@@ -31,6 +31,7 @@ resource "litmus-chaos_infrastructure" "staging" {
 }
 
 # Installs the agent: terraform output -raw agent_manifest | kubectl apply -f -
+# Only do it once, because Litmus gives the agent another key when it connects.
 output "agent_manifest" {
   value     = litmus-chaos_infrastructure.staging.manifest
   sensitive = true
@@ -53,7 +54,7 @@ output "agent_manifest" {
 - `namespace` (String) Namespace of the agent. `litmus` by default.
 - `namespace_exists` (Boolean) Whether the namespace already exists, so that the manifest does not create it. `false` by default. With the `namespace` scope, the manifest never does.
 - `node_selector` (Map of String) Labels of the nodes where the agent can run.
-- `platform_name` (String) Where the cluster runs, such as `AWS`. Only informative. `Others` by default.
+- `platform_name` (String) Where the cluster runs, such as `AWS`. Only informative. `Others` by default, while the web UI of Litmus uses `Kubernetes`.
 - `service_account` (String) Service account of the agent. `litmus` by default.
 - `service_account_exists` (Boolean) Whether the service account already exists, so that the manifest does not create it. `false` by default.
 - `skip_tls_verify` (Boolean) Whether the agent accepts any certificate of Litmus. `false` by default.
@@ -62,9 +63,9 @@ output "agent_manifest" {
 
 ### Read-Only
 
-- `access_key` (String, Sensitive) Key for the first connection of the agent, to install it without `manifest`. Litmus then gives the agent another key, which is not stored here.
+- `access_key` (String, Sensitive) Key of the agent when it was registered or imported, to install it without `manifest`. Litmus gives the agent another one when it first connects, which is not stored here.
 - `id` (String) ID of the infrastructure.
-- `manifest` (String, Sensitive) YAML that installs the agent, for `kubectl apply`. It is the one from when it was registered or imported. The agent connects to the address in `CHAOS_GRAPH_QL_ENDPOINT` of the Litmus server or, if that is empty, to the `host` of the provider.
+- `manifest` (String, Sensitive) YAML that installs the agent, for `kubectl apply`, from when it was registered or imported. Do not apply it again after the agent connects: it has the first key, and the agent would not connect after its next restart. To get a current one, remove this resource from the state and import it. The agent connects to the address in `CHAOS_GRAPH_QL_ENDPOINT` of the Litmus server or, if that is empty, to the `host` of the provider.
 
 <a id="nestedatt--tolerations"></a>
 ### Nested Schema for `tolerations`

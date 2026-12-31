@@ -2,17 +2,22 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
+	rschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -97,8 +102,8 @@ func TestAccInfrastructureResource(t *testing.T) {
 				ImportState:       true,
 				ImportStateVerify: true,
 				ImportStateIdFunc: func(*terraform.State) (string, error) { return projectID + "/" + id, nil },
-				// Litmus does not tell the first ones, and writes the same manifest differently.
-				ImportStateVerifyIgnore: []string{"namespace_exists", "service_account_exists", "skip_tls_verify", "manifest"},
+				// Litmus writes the same manifest a bit differently.
+				ImportStateVerifyIgnore: []string{"manifest"},
 			},
 			{
 				ResourceName:  infrastructureAddress,
@@ -178,8 +183,8 @@ func TestAccInfrastructureResource(t *testing.T) {
 	})
 }
 
-// The settings that Litmus does not tell cannot replace an infrastructure that was just
-// imported, because that would disconnect its agent.
+// Replacing an infrastructure disconnects its agent, so an import has to find out all of its
+// settings.
 func TestAccInfrastructureImport(t *testing.T) {
 	client := testAccUserClient(t, testAccClient(t))
 	name := acctest.RandomWithPrefix("tf-acc")
@@ -199,7 +204,9 @@ func TestAccInfrastructureImport(t *testing.T) {
 		t.Fatal(err)
 	}
 	registration, err := client.RegisterInfrastructure(t.Context(), project.ID, litmus.RegisterInfrastructureRequest{
-		Name: "test", EnvironmentID: environment.ID, Scope: litmus.InfrastructureScopeCluster, SkipTLSVerify: true, NodeSelector: "a=b",
+		Name: "test", EnvironmentID: environment.ID, Scope: litmus.InfrastructureScopeCluster, PlatformName: "Kubernetes",
+		SkipTLSVerify: true, NamespaceExists: true, ServiceAccountExists: true, NodeSelector: "a=true,b=",
+		Tolerations: []litmus.Toleration{{Key: "chaos", Operator: "Exists", Effect: "NoExecute", Seconds: new(60)}, {Operator: "Exists"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -210,8 +217,17 @@ resource "litmus-chaos_infrastructure" "test" {
   environment_id  = %q
   name            = "test"
   scope           = "cluster"
+  platform_name   = "Kubernetes"
   skip_tls_verify = true
-  node_selector   = { a = "b" }
+
+  namespace_exists       = true
+  service_account_exists = true
+
+  node_selector = { a = "true", b = "" }
+  tolerations = [
+    { key = "chaos", operator = "Exists", effect = "NoExecute", toleration_seconds = 60 },
+    { operator = "Exists" },
+  ]
 }
 `, project.ID, environment.ID)
 
@@ -227,14 +243,14 @@ resource "litmus-chaos_infrastructure" "test" {
 			},
 			{
 				Config:           config,
-				ConfigPlanChecks: expectInfrastructure(plancheck.ResourceActionUpdate),
+				ConfigPlanChecks: expectInfrastructure(plancheck.ResourceActionNoop),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(infrastructureAddress, "id", registration.ID),
 					resource.TestCheckResourceAttrSet(infrastructureAddress, "access_key"),
 				),
 			},
 			{
-				Config:           strings.Replace(config, `a = "b"`, `a = "c"`, 1),
+				Config:           strings.Replace(config, "toleration_seconds = 60", "toleration_seconds = 61", 1),
 				ConfigPlanChecks: expectInfrastructure(plancheck.ResourceActionReplace),
 			},
 		},
@@ -243,10 +259,11 @@ resource "litmus-chaos_infrastructure" "test" {
 
 // A real agent connects with the manifest in the state.
 func TestAccInfrastructureAgent(t *testing.T) {
-	client := testAccUserClient(t, testAccClient(t))
+	admin := testAccClient(t)
 	if os.Getenv("LITMUS_TEST_HOST") != "" {
 		t.Skip("needs the cluster in dev/compose.yaml")
 	}
+	client := testAccUserClient(t, admin)
 	project := acctest.RandomWithPrefix("tf-acc")
 	config := infrastructureConfig(project, fmt.Sprintf(`
   name          = "k3s"
@@ -275,16 +292,15 @@ func TestAccInfrastructureAgent(t *testing.T) {
 					if !strings.Contains(spec, `"kubernetes.io/os":"linux"`) || !strings.Contains(spec, `"tolerationSeconds":60`) {
 						return fmt.Errorf("the agent does not have the node selector and tolerations: %s", spec)
 					}
-					for start := time.Now(); time.Since(start) < 3*time.Minute; time.Sleep(time.Second) { // it downloads an image
-						infrastructure, err := client.GetInfrastructure(t.Context(), attributes["project_id"], attributes["id"])
-						if err != nil {
-							return err
-						}
-						if infrastructure.IsActive {
+					var err error
+					for start := time.Now(); time.Since(start) < 5*time.Minute; time.Sleep(time.Second) { // it downloads an image
+						var infrastructure *litmus.Infrastructure
+						infrastructure, err = client.GetInfrastructure(t.Context(), attributes["project_id"], attributes["id"])
+						if err == nil && infrastructure.IsActive {
 							return nil
 						}
 					}
-					return errors.New("the agent did not connect:\n" +
+					return fmt.Errorf("the agent did not connect: %w\n%s", err,
 						kubectl(t, "", "-n", project, "describe", "pods", "-l", "app=subscriber"))
 				},
 			},
@@ -292,6 +308,11 @@ func TestAccInfrastructureAgent(t *testing.T) {
 				// Litmus gave the agent another key, which changes nothing for Terraform.
 				Config:           config,
 				ConfigPlanChecks: expectInfrastructure(plancheck.ResourceActionNoop),
+			},
+			{
+				// It changes nothing with this scope, so the agent stays connected.
+				Config:           strings.Replace(config, "node_selector", "namespace_exists = true\n  node_selector", 1),
+				ConfigPlanChecks: expectInfrastructure(plancheck.ResourceActionUpdate),
 			},
 		},
 	})
@@ -301,7 +322,9 @@ func TestAccInfrastructureAgent(t *testing.T) {
 func kubectl(t *testing.T, stdin string, arguments ...string) string {
 	t.Helper()
 	arguments = append([]string{"compose", "-f", "../../dev/compose.yaml", "exec", "-T", "k3s", "kubectl"}, arguments...)
-	command := exec.CommandContext(context.WithoutCancel(t.Context()), "docker", arguments...)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
+	defer cancel()
+	command := exec.CommandContext(ctx, "docker", arguments...)
 	command.Stdin = strings.NewReader(stdin)
 	out, err := command.CombinedOutput()
 	if err != nil {
@@ -340,6 +363,9 @@ func TestInfrastructureFailures(t *testing.T) {
 
 			read := fwresource.ReadResponse{State: state}
 			r.Read(t.Context(), fwresource.ReadRequest{State: state}, &read)
+			if warned := read.Diagnostics.WarningsCount() > 0; warned != (name == "project gone") {
+				t.Errorf("read: %v", read.Diagnostics)
+			}
 			if read.Diagnostics.HasError() == test.wantGone || read.State.Raw.IsNull() != test.wantGone {
 				t.Errorf("read: state = %v, %v", read.State.Raw, read.Diagnostics)
 			}
@@ -358,8 +384,10 @@ func TestRegisterInfrastructureFailures(t *testing.T) {
 		answer      answer
 		wantUnclear bool
 	}{
-		"refused": {answer{body: `{"errors":[{"message":"Invalid EnvironmentID"}]}`}, false},
-		"lost":    {answer{status: http.StatusGatewayTimeout}, true},
+		"refused":             {answer{body: `{"errors":[{"message":"Invalid EnvironmentID"}]}`}, false},
+		"denied":              {answer{body: `{"errors":[{"message":"permission_denied"}]}`}, false},
+		"failed after saving": {answer{body: `{"errors":[{"message":"failed to open the file"}]}`}, true},
+		"lost":                {answer{status: http.StatusGatewayTimeout}, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := &infrastructureResource{client: fakeLitmus(t, map[string]answer{"registerInfra": test.answer})}
@@ -375,6 +403,87 @@ func TestRegisterInfrastructureFailures(t *testing.T) {
 				t.Errorf("diagnostics = %v", resp.Diagnostics)
 			}
 		})
+	}
+}
+
+func TestRegisterInfrastructureRequest(t *testing.T) {
+	var got litmus.RegisterInfrastructureRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body := struct {
+			Variables struct {
+				Request *litmus.RegisterInfrastructureRequest
+			}
+		}{}
+		body.Variables.Request = &got
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		_, _ = w.Write([]byte(`{"data":{"registerInfra":{"infraID":"id","manifest":"  ACCESS_KEY: secret\n"}}}`))
+	}))
+	defer server.Close()
+	client, err := litmus.New(t.Context(), server.URL, litmus.Credentials{Token: "token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &infrastructureResource{client: client}
+	state := infrastructureState(t, r)
+	plan := tfsdk.Plan(state)
+	var model infrastructureResourceModel
+	diags := plan.Get(t.Context(), &model)
+	text := types.StringValue
+	model.Description, model.PlatformName, model.Namespace, model.ServiceAccount = text("described"), text("AWS"), text("chaos"), text("agent")
+	model.Tags = types.SetValueMust(types.StringType, []attr.Value{text("tag")})
+	model.ServiceAccountExists = types.BoolValue(true)
+	model.NodeSelector = types.MapValueMust(types.StringType, map[string]attr.Value{"b": text("2"), "a": text("1")})
+	tolerations, d := types.ListValueFrom(t.Context(), model.Tolerations.ElementType(t.Context()), []tolerationModel{
+		{Key: text("key"), Operator: text("Equal"), Value: text("value"), Effect: text("NoExecute"), Seconds: types.Int32Value(0)},
+	})
+	diags.Append(d...)
+	model.Tolerations = tolerations
+	diags.Append(plan.Set(t.Context(), model)...)
+	state.RemoveResource(t.Context())
+	resp := fwresource.CreateResponse{State: state}
+	r.Create(t.Context(), fwresource.CreateRequest{Plan: plan}, &resp)
+	diags.Append(resp.Diagnostics...)
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	want := litmus.RegisterInfrastructureRequest{
+		Name: "name", EnvironmentID: "environment", Scope: "cluster", Description: "described", Tags: []string{"tag"},
+		PlatformName: "AWS", Namespace: "chaos", ServiceAccount: "agent", ServiceAccountExists: true, NodeSelector: "a=1,b=2",
+		Tolerations: []litmus.Toleration{{Key: "key", Operator: "Equal", Value: "value", Effect: "NoExecute", Seconds: new(0)}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("request = %+v, want %+v", got, want)
+	}
+}
+
+// Litmus cannot change infrastructures, so a setting that does not replace them is a setting
+// whose changes are ignored.
+func TestInfrastructureChangesReplace(t *testing.T) {
+	r := &infrastructureResource{}
+	var schema fwresource.SchemaResponse
+	r.Schema(t.Context(), fwresource.SchemaRequest{}, &schema)
+	for name, attribute := range schema.Schema.Attributes {
+		if !attribute.IsRequired() && !attribute.IsOptional() {
+			continue
+		}
+		var modifiers int
+		switch a := attribute.(type) {
+		case rschema.StringAttribute:
+			modifiers = len(a.PlanModifiers)
+		case rschema.BoolAttribute:
+			modifiers = len(a.PlanModifiers)
+		case rschema.SetAttribute:
+			modifiers = len(a.PlanModifiers)
+		case rschema.MapAttribute:
+			modifiers = len(a.PlanModifiers)
+		case rschema.ListNestedAttribute:
+			modifiers = len(a.PlanModifiers)
+		}
+		if modifiers != 1 {
+			t.Errorf("%s does not replace the infrastructure", name)
+		}
 	}
 }
 

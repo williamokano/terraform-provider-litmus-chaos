@@ -16,6 +16,7 @@ resource "litmus-chaos_infrastructure" "staging" {
 }
 
 # Installs the agent: terraform output -raw agent_manifest | kubectl apply -f -
+# Only do it once, because Litmus gives the agent another key when it connects.
 output "agent_manifest" {
   value     = litmus-chaos_infrastructure.staging.manifest
   sensitive = true
