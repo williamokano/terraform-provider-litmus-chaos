@@ -9,11 +9,12 @@ Published on the [Terraform Registry](https://registry.terraform.io/providers/wi
 
 ## What it supports
 
-| Type        | Name                   | What it does                                       |
-|-------------|------------------------|----------------------------------------------------|
-| Resource    | `litmus-chaos_project` | Create, rename, import, and delete projects        |
-| Resource    | `litmus-chaos_environment` | Create, change, import, and delete environments |
-| Data source | `litmus-chaos_user`    | Look up a user's ID, name, email, and role by username |
+| Type        | Name                          | What it does                                                          |
+|-------------|-------------------------------|-----------------------------------------------------------------------|
+| Resource    | `litmus-chaos_project`        | Create, rename, import, and delete projects                           |
+| Resource    | `litmus-chaos_environment`    | Create, change, import, and delete environments                       |
+| Resource    | `litmus-chaos_project_member` | Invite users to a project, change their role, import, and remove them |
+| Data source | `litmus-chaos_user`           | Look up a user's ID, name, email, and role by username                |
 
 Chaos infrastructures and experiments are not supported yet.
 
