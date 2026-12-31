@@ -3,7 +3,8 @@ const config = {
     plugins: [
         '@semantic-release/commit-analyzer',
         '@semantic-release/release-notes-generator',
-        '@semantic-release/github',
+        // GoReleaser publishes the draft once it has every file.
+        ['@semantic-release/github', { draftRelease: true }],
     ],
 }
 

@@ -1,8 +1,8 @@
 name: Release
 
 # Run it by hand. semantic-release picks the version from the commit messages, tags it
-# and creates the GitHub release; GoReleaser then adds the signed binaries, which the
-# Terraform Registry publishes.
+# and drafts the GitHub release; GoReleaser then adds the signed binaries and publishes it,
+# which tells the Terraform Registry.
 #
 # If the binaries fail after the tag was created, run it again with that tag. It uses the
 # code and configuration of the tag.
@@ -25,8 +25,6 @@ jobs:
     name: Build and sign without publishing
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    outputs:
-      archives: ${{ steps.count.outputs.archives }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,10 +45,6 @@ jobs:
           args: release --snapshot --clean
         env:
           GPG_FINGERPRINT: ${{ steps.gpg.outputs.fingerprint }}
-      - id: count
-        run: |
-          archives=(dist/*.zip)
-          echo "archives=${#archives[@]}" >> "$GITHUB_OUTPUT"
 
   version:
     name: Choose the version
@@ -81,7 +75,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
-          ARCHIVES: ${{ needs.rehearse.outputs.archives }}
         run: |
           git fetch --tags --force
           if [ -z "$TAG" ]; then
@@ -93,17 +86,15 @@ jobs:
             exit 0
           fi
           # semantic-release may have failed after pushing the tag.
-          if ! assets=$(gh release view "$TAG" --json assets 2> error.txt); then
+          if ! draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2> error.txt); then
             cat error.txt
             grep -q 'release not found' error.txt
-            gh release create "$TAG" --verify-tag --generate-notes
-            assets='{"assets":[]}'
+            gh release create "$TAG" --draft --title "$TAG" --verify-tag --generate-notes
+            draft=true
           fi
           # Replacing published files would break the lock files of those who use them.
-          # Complete means every archive, plus checksums, signature and manifest.
-          uploaded=$(jq '[.assets[] | select(.state == "uploaded")] | length' <<< "$assets")
-          if [ "$uploaded" -ge $((ARCHIVES + 3)) ]; then
-            echo "::warning::$TAG is already complete, so it was left alone."
+          if [ "$draft" = false ]; then
+            echo "::warning::$TAG is already published, so it was left alone."
             exit 0
           fi
           echo "name=$TAG" >> "$GITHUB_OUTPUT"
