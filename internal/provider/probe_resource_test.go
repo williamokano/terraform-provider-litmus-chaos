@@ -198,6 +198,13 @@ resource "litmus-chaos_probe" "test" {
 				ConfigPlanChecks: action(plancheck.ResourceActionCreate),
 			},
 			{
+				// As the documentation says to write it.
+				Config: strings.Replace(config(settings+prometheus), `"up"`, `"label_replace(up, 'a', '\\$1', 'b', '(.*)')"`, 1),
+				Check: inLitmus(litmus.ProbeTypePrometheus, func(p *litmus.Probe) bool {
+					return p.Prometheus.Query == `label_replace(up, 'a', '\$1', 'b', '(.*)')`
+				}),
+			},
+			{
 				Config: config(settings+kubernetes) + `
 resource "litmus-chaos_probe" "same" {
   project_id = litmus-chaos_project.test.id
@@ -360,6 +367,11 @@ func TestExpectedValues(t *testing.T) {
 		{"string", "contains", "a,b", false},
 		{"string", "matches", "^a{1,3}$", false},
 		{"string", "equal", "", true},
+		{"string", "contains", "", false},
+		{"string", "contains", "(", true},
+		{"string", "matches", "", false},
+		{"string", "matches", "(", false},
+		{"string", "notMatches", "^a+$", true},
 		{"string", "oneOf", "a,b", true},
 		{"string", "oneOf", "a", false},
 		{"int", "==", "200", true},
@@ -383,6 +395,7 @@ func TestShellVariables(t *testing.T) {
 	for query, want := range map[string]bool{
 		`up{job=~'foo$'}`: true, `label_replace(up, 'a', '\$1', 'b', '(.*)')`: true, `up{job=~'(a|b)$'}`: true,
 		`label_replace(up, 'a', '$1', 'b', '(.*)')`: false, `$HOME`: false, `up{a='${b}'}`: false, `$(id)`: false,
+		`$[1+1]`: false, `\\$HOME`: false, `\\\$HOME`: true,
 	} {
 		if got := !shellVariable.MatchString(query); got != want {
 			t.Errorf("%s: valid = %v", query, got)

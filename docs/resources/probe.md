@@ -134,7 +134,7 @@ Required:
 
 Optional:
 
-- `query` (String) Query to run. The agent runs it in a shell between double quotes, so use single quotes in it, such as `up{job='api'}`, and write `\$1` for `$1` and `\\\\` for `\\`.
+- `query` (String) Query to run. The agent runs it in a shell between double quotes, so use single quotes in it, such as `up{job='api'}`. The shell also replaces `$1` and takes one of two backslashes: in a quoted string of Terraform, write `\\$1` for `$1`.
 - `query_path` (String) File with the query, in the pod of the fault.
 
 ## Import

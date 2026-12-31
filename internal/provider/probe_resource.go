@@ -247,7 +247,8 @@ func (r *probeResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 				"endpoint": required("URL of Prometheus."),
 				"query": schema.StringAttribute{
 					Description: "Query to run. The agent runs it in a shell between double quotes, so use single quotes in it, such as " +
-						"`up{job='api'}`, and write `\\$1` for `$1` and `\\\\\\\\` for `\\\\`.",
+						"`up{job='api'}`. The shell also replaces `$1` and takes one of two backslashes: in a quoted string of Terraform, " +
+						"write `\\\\$1` for `$1`.",
 					Optional: true,
 					Validators: []validator.String{
 						stringvalidator.ExactlyOneOf(
@@ -354,6 +355,15 @@ func checkExpected(kind, criteria, value string) error {
 		return errors.New("needs two values separated by a comma with between")
 	case criteria != "oneOf" && criteria != "between" && len(values) > 1:
 		return errors.New("cannot have commas with " + criteria)
+	}
+	switch criteria {
+	case "contains", "matches", "notMatches":
+		if value == "" {
+			return errors.New("cannot be empty with " + criteria)
+		}
+		if _, err := regexp.Compile(value); err != nil && criteria != "contains" {
+			return errors.New("has to be a valid regular expression: " + err.Error())
+		}
 	}
 	for _, v := range values {
 		var err error
@@ -718,12 +728,12 @@ func (v sourceValidator) ValidateString(ctx context.Context, req validator.Strin
 }
 
 // shellVariable matches what a shell replaces between double quotes.
-var shellVariable = regexp.MustCompile(`(^|[^\\])\$[\w{(@*#?$!-]`)
+var shellVariable = regexp.MustCompile(`(^|[^\\])(\\\\)*\$[\w{(\[@*#?$!-]`)
 
 type shellVariableValidator struct{}
 
 func (shellVariableValidator) Description(context.Context) string {
-	return "must not have $ before a name or number, which the shell of the agent replaces. Write \\$ instead"
+	return "must not have $ before a name or number, which the shell of the agent replaces. In a quoted string of Terraform, write \\\\$ instead"
 }
 
 func (v shellVariableValidator) MarkdownDescription(ctx context.Context) string {
