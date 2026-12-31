@@ -38,7 +38,7 @@ resource "litmus-chaos_user" "jane" {
 
 > **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
 
-- `password_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Password to log in with. Litmus makes new users change it. It is not stored in the state, so changing it only has an effect together with `password_wo_version`.
+- `password_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Password to log in with: 8 to 16 characters, with a digit, a lowercase and an uppercase letter, and one of `@$!%*?_&#`. Litmus makes new users change it. It is not stored in the state, so changing it only has an effect together with `password_wo_version`.
 - `role` (String) Role in the control plane, either `admin` or `user`. Litmus cannot change it later, so that is an error.
 - `username` (String) Username to log in with. Litmus cannot change it later, so that is an error.
 
@@ -46,7 +46,7 @@ resource "litmus-chaos_user" "jane" {
 
 - `email` (String) Email. Only the user can change it later, so that is an error. Without it, Terraform accepts the one the user has.
 - `name` (String) Display name. Only the user can change it later, so that is an error. Without it, Terraform accepts the one the user has.
-- `password_wo_version` (Number) Change it, for example to the next number, to replace the password of the user with `password_wo`.
+- `password_wo_version` (Number) Change it, for example to the next number, to replace the password of the user with `password_wo`. After importing a user, setting it also replaces their password, so leave it out to keep the one they have.
 
 ### Read-Only
 
@@ -60,6 +60,7 @@ Import is supported using the following syntax:
 The [`terraform import` command](https://developer.hashicorp.com/terraform/cli/commands/import) can be used, for example:
 
 ```shell
-# Users are imported by their username. The next apply activates the ones who are deactivated.
+# Users are imported by their username. The next apply activates the ones who are deactivated,
+# with password_wo. The others keep their password, unless password_wo_version is set.
 terraform import litmus-chaos_user.jane "jane.doe"
 ```

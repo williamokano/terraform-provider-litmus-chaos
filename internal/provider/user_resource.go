@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -76,16 +77,18 @@ func (r *userResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				)},
 			},
 			"password_wo": schema.StringAttribute{
-				Description: "Password to log in with. Litmus makes new users change it. It is not stored in the state, so " +
+				Description: "Password to log in with: 8 to 16 characters, with a digit, a lowercase and an uppercase letter, and one of " +
+					"`@$!%*?_&#`. Litmus makes new users change it. It is not stored in the state, so " +
 					"changing it only has an effect together with `password_wo_version`.",
 				Required:   true,
 				Sensitive:  true,
 				WriteOnly:  true,
-				Validators: []validator.String{stringvalidator.LengthAtLeast(1)},
+				Validators: []validator.String{passwordValidator{}},
 			},
 			"password_wo_version": schema.Int64Attribute{
-				Description: "Change it, for example to the next number, to replace the password of the user with `password_wo`.",
-				Optional:    true,
+				Description: "Change it, for example to the next number, to replace the password of the user with `password_wo`. " +
+					"After importing a user, setting it also replaces their password, so leave it out to keep the one they have.",
+				Optional: true,
 			},
 			"role": schema.StringAttribute{
 				Description: "Role in the control plane, either `admin` or `user`." + fixed,
@@ -164,7 +167,8 @@ func (r *userResource) Create(ctx context.Context, req resource.CreateRequest, r
 		detail := "Could not create the user: " + err.Error()
 		if apiErr, ok := errors.AsType[*litmus.APIError](err); ok && apiErr.Code == "user_exists" {
 			detail += "\n\nUsernames stay taken when users are deactivated. If this user is yours, import them with the username as the ID. " +
-				"If they are deactivated, the next apply activates them, with the access they had."
+				"If they are deactivated, the next apply activates them, with the access they had. " +
+				"If they are active, they keep their password unless `password_wo_version` is set."
 		}
 		resp.Diagnostics.AddError("Error creating Litmus Chaos User", detail)
 		return
@@ -181,13 +185,13 @@ func (r *userResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 		return
 	}
 
-	user, err := r.client.GetUser(ctx, state.ID.ValueString())
-	if errors.Is(err, litmus.ErrNotFound) {
-		resp.State.RemoveResource(ctx)
-		return
-	}
+	user, err := r.find(ctx, state.ID.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddError("Error reading Litmus Chaos User", "Could not read the user: "+err.Error())
+		return
+	}
+	if user == nil {
+		resp.State.RemoveResource(ctx)
 		return
 	}
 
@@ -238,8 +242,8 @@ func (r *userResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 	if err == nil {
 		return
 	}
-	user, findErr := r.client.GetUser(ctx, state.ID.ValueString())
-	if errors.Is(findErr, litmus.ErrNotFound) || findErr == nil && !isActive(user) {
+	user, findErr := r.find(ctx, state.ID.ValueString())
+	if findErr == nil && (user == nil || !isActive(user)) {
 		return
 	}
 	detail := "Could not deactivate the user: " + err.Error()
@@ -265,6 +269,25 @@ func (r *userResource) ImportState(ctx context.Context, req resource.ImportState
 	resp.Diagnostics.AddError("Error importing Litmus Chaos User", "There is no user with the username \""+req.ID+"\".")
 }
 
+// find returns a user, or nil if they certainly do not exist. Litmus says that a user does not
+// exist when its database fails too, but not when it lists them.
+func (r *userResource) find(ctx context.Context, id string) (*litmus.User, error) {
+	user, err := r.client.GetUser(ctx, id)
+	if !errors.Is(err, litmus.ErrNotFound) {
+		return user, err
+	}
+	users, listErr := r.client.ListUsers(ctx)
+	if listErr != nil {
+		return nil, listErr
+	}
+	for _, user := range users {
+		if user.ID == id {
+			return &user, nil
+		}
+	}
+	return nil, nil
+}
+
 func isActive(user *litmus.User) bool {
 	return user.DeactivatedAt.IsZero()
 }
@@ -276,4 +299,27 @@ func (m *userResourceModel) set(user *litmus.User) {
 	m.Name = types.StringValue(user.Name)
 	m.Email = types.StringValue(user.Email)
 	m.Active = types.BoolValue(isActive(user))
+}
+
+// passwordValidator has the rules of Litmus, which only checks them when a password changes.
+type passwordValidator struct{}
+
+func (passwordValidator) Description(context.Context) string {
+	return "must have 8 to 16 characters, with a digit, a lowercase letter, an uppercase letter and one of @$!%*?_&#"
+}
+
+func (v passwordValidator) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
+
+func (v passwordValidator) ValidateString(ctx context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	password := req.ConfigValue.ValueString()
+	valid := len(password) >= 8 && len(password) <= 16
+	for _, needed := range []string{"0123456789", "abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "@$!%*?_&#"} {
+		valid = valid && strings.ContainsAny(password, needed)
+	}
+	if !valid {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid password", "It "+v.Description(ctx)+".")
+	}
 }

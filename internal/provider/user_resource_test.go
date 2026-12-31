@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -147,15 +148,20 @@ func TestUserFailures(t *testing.T) {
 	user := func(role string, deactivatedAt int) answer {
 		return answer{body: fmt.Sprintf(`{"userID":"id","username":"name","role":%q,"deactivatedAt":%d}`, role, deactivatedAt)}
 	}
+	missing := answer{http.StatusBadRequest, `{"error":"user does not exist"}`}
 	refused := answer{http.StatusBadRequest, `{"error":"cannot remove admin"}`}
 	tests := map[string]struct {
 		role          string
-		get           answer
+		get, list     answer
 		wantGone      bool // from the state, after reading
 		wantReadErr   bool
 		wantDeleteErr string
 	}{
-		"gone":                {role: "user", get: answer{http.StatusBadRequest, `{"error":"user does not exist"}`}, wantGone: true},
+		"gone": {role: "user", get: missing, list: answer{body: `[]`}, wantGone: true},
+		"database error": {
+			role: "user", get: missing, list: answer{http.StatusInternalServerError, `{"error":"server_error"}`},
+			wantReadErr: true, wantDeleteErr: "Could not deactivate",
+		},
 		"already deactivated": {role: "user", get: user("user", 1)},
 		"admin":               {role: "admin", get: user("admin", 0), wantDeleteErr: "terraform state rm"},
 		"outage":              {role: "user", get: answer{status: http.StatusBadGateway}, wantReadErr: true, wantDeleteErr: "Could not deactivate"},
@@ -165,7 +171,9 @@ func TestUserFailures(t *testing.T) {
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
-			r := &userResource{client: fakeLitmus(t, map[string]answer{"/auth/get_user/id": test.get, "/auth/update/state": refused})}
+			r := &userResource{client: fakeLitmus(t, map[string]answer{
+				"/auth/get_user/id": test.get, "/auth/users": test.list, "/auth/update/state": refused,
+			})}
 			state := userState(t, r, test.role)
 
 			read := fwresource.ReadResponse{State: state}
@@ -180,6 +188,53 @@ func TestUserFailures(t *testing.T) {
 				t.Errorf("delete: %v", deleted.Diagnostics)
 			}
 		})
+	}
+}
+
+// If the new password is refused, the user must not become active with the old one.
+func TestActivateUser(t *testing.T) {
+	ok, refused := answer{body: `{}`}, answer{http.StatusUnauthorized, `{"error":"password_policy_violation"}`}
+	tests := map[string]struct {
+		answers map[string]answer
+		want    string
+	}{
+		"password refused":   {map[string]answer{"/auth/reset/password": refused}, "Could not set the password"},
+		"activation refused": {map[string]answer{"/auth/reset/password": ok, "/auth/update/state": refused}, "Could not activate"},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			r := &userResource{client: fakeLitmus(t, test.answers)}
+			plan := userState(t, r, "user")
+			var model userResourceModel
+			if diags := plan.Get(t.Context(), &model); diags.HasError() {
+				t.Fatal(diags)
+			}
+			model.Active = types.BoolValue(false)
+			state := stateOf(t, r, model)
+			model.Password = types.StringValue("Litmus@1234")
+			config := stateOf(t, r, model)
+			resp := fwresource.UpdateResponse{State: state}
+			r.Update(t.Context(), fwresource.UpdateRequest{Plan: tfsdk.Plan(plan), State: state, Config: tfsdk.Config(config)}, &resp)
+			if !strings.Contains(fmt.Sprint(resp.Diagnostics), test.want) || !resp.State.Raw.Equal(state.Raw) {
+				t.Errorf("state = %v, %v", resp.State.Raw, resp.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestPasswordValidator(t *testing.T) {
+	for password, want := range map[string]bool{
+		"Litmus@1": true, "Litmus@123456789": true, "Litmus@1234567890": false, "Lit@1": false,
+		"litmus@1": false, "LITMUS@1": false, "Litmus@@": false, "Litmus-11": false,
+	} {
+		var resp validator.StringResponse
+		passwordValidator{}.ValidateString(t.Context(), validator.StringRequest{ConfigValue: types.StringValue(password)}, &resp)
+		if resp.Diagnostics.HasError() == want {
+			t.Errorf("%s: %v", password, resp.Diagnostics)
+		}
+		if strings.Contains(fmt.Sprint(resp.Diagnostics), password) {
+			t.Errorf("the error shows the password: %v", resp.Diagnostics)
+		}
 	}
 }
 

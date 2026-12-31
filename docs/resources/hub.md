@@ -48,7 +48,7 @@ resource "litmus-chaos_hub" "private" {
 
 ### Required
 
-- `branch` (String) Branch of the repository.
+- `branch` (String) Branch of the repository. Litmus also takes a tag, but then it cannot update the hub.
 - `name` (String) Name of the hub. It has to be unique in the project.
 - `project_id` (String) ID of the project it belongs to. Changing it creates a new hub.
 - `url` (String) URL of the git repository.
@@ -61,7 +61,7 @@ resource "litmus-chaos_hub" "private" {
 - `credentials_wo_version` (Number) Change it, for example to the next number, to send a new password, token or key to Litmus.
 - `description` (String) Description of the hub. Empty by default.
 - `password_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Password for the repository. It is not stored in the state, so changing it only has an effect together with `credentials_wo_version`.
-- `ssh_private_key_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Private SSH key for the repository. It is not stored in the state, so changing it only has an effect together with `credentials_wo_version`.
+- `ssh_private_key_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Private SSH key for the repository, without a passphrase. It is not stored in the state, so changing it only has an effect together with `credentials_wo_version`.
 - `tags` (Set of String) Tags of the hub. None by default.
 - `token_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Access token for the repository. It is not stored in the state, so changing it only has an effect together with `credentials_wo_version`.
 - `username` (String) Username for the repository. Litmus does not tell it, so changes made outside Terraform go unnoticed.

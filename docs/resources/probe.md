@@ -3,12 +3,12 @@
 page_title: "litmus-chaos_probe Resource - terraform-provider-litmus-chaos"
 subcategory: ""
 description: |-
-  Manages a probe of a project, which checks a hypothesis about the system while a fault runs. It needs exactly one of http, command, prometheus and kubernetes. Changing which one creates a new probe.
+  Manages a probe of a project, which checks a hypothesis about the system while a fault runs. It needs exactly one of http, command, prometheus and kubernetes. Changing which one creates a new probe. The settings that Litmus accepts but does not pass to its agent are not supported.
 ---
 
 # litmus-chaos_probe (Resource)
 
-Manages a probe of a project, which checks a hypothesis about the system while a fault runs. It needs exactly one of `http`, `command`, `prometheus` and `kubernetes`. Changing which one creates a new probe.
+Manages a probe of a project, which checks a hypothesis about the system while a fault runs. It needs exactly one of `http`, `command`, `prometheus` and `kubernetes`. Changing which one creates a new probe. The settings that Litmus accepts but does not pass to its agent are not supported.
 
 ## Example Usage
 
@@ -26,7 +26,6 @@ resource "litmus-chaos_probe" "health" {
 
   http = {
     url           = "http://payments.default.svc/health"
-    method        = "GET"
     criteria      = "=="
     response_code = "200"
   }
@@ -39,9 +38,10 @@ resource "litmus-chaos_probe" "errors" {
   interval   = "5s"
 
   prometheus = {
-    endpoint   = "http://prometheus.monitoring.svc:9090"
-    query      = "sum(rate(http_requests_total{code=~\"5..\"}[1m]))"
-    comparator = { type = "float", criteria = "<=", value = "0.1" }
+    endpoint = "http://prometheus.monitoring.svc:9090"
+    query    = "sum(rate(http_requests_total{code=~'5..'}[1m]))"
+    criteria = "<="
+    value    = "0.1"
   }
 }
 ```
@@ -61,13 +61,11 @@ resource "litmus-chaos_probe" "errors" {
 - `attempts` (Number) How many times to try before the check fails.
 - `command` (Attributes) Checks the output of a shell command. (see [below for nested schema](#nestedatt--command))
 - `description` (String) Description of the probe. Empty by default.
-- `evaluation_timeout` (String) How long to evaluate the probe for, such as `1m`.
 - `http` (Attributes) Checks the status of the response of a URL. (see [below for nested schema](#nestedatt--http))
-- `initial_delay` (String) Time to wait before the first check, such as `10s`. Litmus does not support it with `kubernetes`.
-- `kubernetes` (Attributes) Checks, creates or deletes Kubernetes resources. (see [below for nested schema](#nestedatt--kubernetes))
+- `initial_delay` (String) Time to wait before the first check, such as `10s`. Only for `command` and `prometheus`.
+- `kubernetes` (Attributes) Checks or deletes the Kubernetes resources that match the selectors. (see [below for nested schema](#nestedatt--kubernetes))
 - `polling_interval` (String) Time between checks in the continuous modes, such as `1s`.
 - `prometheus` (Attributes) Checks the result of a Prometheus query. It needs either `query` or `query_path`. (see [below for nested schema](#nestedatt--prometheus))
-- `retries` (Number) How many times to repeat a failed check.
 - `stop_on_failure` (Boolean) Whether to stop the experiment when the probe fails. `false` by default.
 - `tags` (Set of String) Tags of the probe. None by default.
 
@@ -77,7 +75,7 @@ resource "litmus-chaos_probe" "errors" {
 Required:
 
 - `command` (String) Command to run.
-- `comparator` (Attributes) What to compare the result with. (see [below for nested schema](#nestedatt--command--comparator))
+- `comparator` (Attributes) What to compare the output with. (see [below for nested schema](#nestedatt--command--comparator))
 
 Optional:
 
@@ -89,8 +87,8 @@ Optional:
 Required:
 
 - `criteria` (String) For numbers, one of `==`, `!=`, `>=`, `<=`, `>`, `<`, `oneOf`, `between`. For strings, one of `equal`, `notEqual`, `contains`, `matches`, `notMatches`, `oneOf`.
-- `type` (String) Type of the result: `string`, `int` or `float`.
-- `value` (String) Expected value.
+- `type` (String) Type of the output: `string`, `int` or `float`.
+- `value` (String) Expected value. `oneOf` and `between` take values separated by commas, such as `1,2`.
 
 
 
@@ -100,16 +98,12 @@ Required:
 Required:
 
 - `criteria` (String) How to compare the status: one of `==`, `!=`, `>=`, `<=`, `>`, `<`, `oneOf`, `between`.
-- `method` (String) Either `GET` or `POST`.
-- `response_code` (String) Expected status, such as `200`.
+- `response_code` (String) Expected status, such as `200`. `oneOf` and `between` take values separated by commas, such as `200,201`.
 - `url` (String) URL to request.
 
 Optional:
 
-- `body` (String) Body of a `POST`. Litmus does not tell it, so changes made outside Terraform go unnoticed.
-- `body_path` (String) File with the body of a `POST`, instead of `body`. Litmus does not tell it, so changes made outside Terraform go unnoticed.
-- `content_type` (String) Content type of a `POST`. Litmus does not tell it, so changes made outside Terraform go unnoticed.
-- `insecure_skip_verify` (Boolean) Whether to accept any TLS certificate. `false` by default.
+- `method` (String) Only `GET`, the default. Litmus does not pass the body of a `POST` to its agent, so those always fail.
 
 
 <a id="nestedatt--kubernetes"></a>
@@ -117,17 +111,16 @@ Optional:
 
 Required:
 
-- `operation` (String) One of `present`, `absent`, `create` and `delete`.
+- `operation` (String) One of `present`, `absent` and `delete`, which deletes every match and needs a selector.
 - `resource` (String) Plural name of the kind of resource, such as `deployments`.
 - `version` (String) API version of the resource, such as `v1`.
 
 Optional:
 
-- `field_selector` (String) Field selector of the resources.
+- `field_selector` (String) Field selector of the resources. `metadata.name=x` selects one by its name.
 - `group` (String) API group of the resource, such as `apps`. Leave it out for the core one.
 - `label_selector` (String) Label selector of the resources.
 - `namespace` (String) Namespace of the resource.
-- `resource_names` (String) Names of the resources, separated by commas.
 
 
 <a id="nestedatt--prometheus"></a>
@@ -135,22 +128,14 @@ Optional:
 
 Required:
 
-- `comparator` (Attributes) What to compare the result with. (see [below for nested schema](#nestedatt--prometheus--comparator))
+- `criteria` (String) How to compare the result, which is always a number: one of `==`, `!=`, `>=`, `<=`, `>`, `<`, `oneOf`, `between`.
 - `endpoint` (String) URL of Prometheus.
+- `value` (String) Expected value. `oneOf` and `between` take values separated by commas, such as `0.5,1`.
 
 Optional:
 
-- `query` (String) Query to run.
-- `query_path` (String) File with the query.
-
-<a id="nestedatt--prometheus--comparator"></a>
-### Nested Schema for `prometheus.comparator`
-
-Required:
-
-- `criteria` (String) For numbers, one of `==`, `!=`, `>=`, `<=`, `>`, `<`, `oneOf`, `between`. For strings, one of `equal`, `notEqual`, `contains`, `matches`, `notMatches`, `oneOf`.
-- `type` (String) Type of the result: `string`, `int` or `float`.
-- `value` (String) Expected value.
+- `query` (String) Query to run. Use single quotes in it, such as `up{job='api'}`, because the agent runs it in a shell between double quotes.
+- `query_path` (String) File with the query, in the pod of the fault.
 
 ## Import
 

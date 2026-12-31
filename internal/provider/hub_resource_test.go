@@ -63,6 +63,14 @@ resource "litmus-chaos_hub" "test" {
 				ExpectError: regexp.MustCompile("slashes"),
 			},
 			{
+				Config:      config("..", "master", ""),
+				ExpectError: regexp.MustCompile("(?i)none of"),
+			},
+			{
+				Config:      config("test", "master", `auth_type = "SSH"`+"\n"+`ssh_private_key_wo = "broken"`),
+				ExpectError: regexp.MustCompile("Invalid SSH key"),
+			},
+			{
 				Config:      config("test", "master", `auth_type = "BASIC"`+"\n"+`username = "me"`+"\n"+`token_wo = "x"`),
 				ExpectError: regexp.MustCompile("(?s)Missing password_wo.*Unexpected token_wo|Unexpected token_wo.*Missing password_wo"),
 			},
@@ -95,6 +103,10 @@ resource "litmus-chaos_hub" "test" {
 				Config:           config("renamed", "master", `description = "d"`+"\n"+`tags = ["b", "a"]`),
 				ConfigPlanChecks: action(plancheck.ResourceActionUpdate),
 				Check:            inLitmus("renamed", 2),
+			},
+			{
+				Config:      config("Litmus ChaosHub", "master", ""),
+				ExpectError: regexp.MustCompile("another hub"),
 			},
 			{
 				// Litmus drops its copy of the repository before it finds out.
@@ -168,6 +180,21 @@ func TestReadBrokenHub(t *testing.T) {
 	resp.Diagnostics.Append(resp.State.Get(t.Context(), &got)...)
 	if resp.Diagnostics.HasError() || got.Available.ValueBool() {
 		t.Errorf("available = %v, %v", got.Available, resp.Diagnostics)
+	}
+}
+
+// Failing to check a new hub does not mean that it is broken, and must not replace it.
+func TestCreateUncheckedHub(t *testing.T) {
+	r := &hubResource{client: fakeLitmus(t, map[string]answer{
+		"addChaosHub":                    {body: `{"data":{"addChaosHub":{"id":"id"}}}`},
+		"listChaosHub":                   {status: http.StatusBadGateway},
+		"/auth/get_project_role/project": {body: `{"role":"Owner"}`},
+	})}
+	state := hubState(t, r)
+	resp := fwresource.CreateResponse{State: state}
+	r.Create(t.Context(), fwresource.CreateRequest{Plan: tfsdk.Plan(state), Config: tfsdk.Config(state)}, &resp)
+	if resp.Diagnostics.HasError() || resp.Diagnostics.WarningsCount() != 1 {
+		t.Errorf("diagnostics = %v", resp.Diagnostics)
 	}
 }
 

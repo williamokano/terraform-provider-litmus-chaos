@@ -11,7 +11,6 @@ resource "litmus-chaos_probe" "health" {
 
   http = {
     url           = "http://payments.default.svc/health"
-    method        = "GET"
     criteria      = "=="
     response_code = "200"
   }
@@ -24,8 +23,9 @@ resource "litmus-chaos_probe" "errors" {
   interval   = "5s"
 
   prometheus = {
-    endpoint   = "http://prometheus.monitoring.svc:9090"
-    query      = "sum(rate(http_requests_total{code=~\"5..\"}[1m]))"
-    comparator = { type = "float", criteria = "<=", value = "0.1" }
+    endpoint = "http://prometheus.monitoring.svc:9090"
+    query    = "sum(rate(http_requests_total{code=~'5..'}[1m]))"
+    criteria = "<="
+    value    = "0.1"
   }
 }

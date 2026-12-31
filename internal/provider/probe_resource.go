@@ -1,9 +1,12 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"reflect"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -38,33 +41,27 @@ type probeResource struct {
 }
 
 type probeResourceModel struct {
-	ProjectID         types.String          `tfsdk:"project_id"`
-	Name              types.String          `tfsdk:"name"`
-	Description       types.String          `tfsdk:"description"`
-	Tags              types.Set             `tfsdk:"tags"`
-	Timeout           types.String          `tfsdk:"timeout"`
-	Interval          types.String          `tfsdk:"interval"`
-	Attempts          types.Int64           `tfsdk:"attempts"`
-	Retries           types.Int64           `tfsdk:"retries"`
-	PollingInterval   types.String          `tfsdk:"polling_interval"`
-	InitialDelay      types.String          `tfsdk:"initial_delay"`
-	EvaluationTimeout types.String          `tfsdk:"evaluation_timeout"`
-	StopOnFailure     types.Bool            `tfsdk:"stop_on_failure"`
-	HTTP              *httpProbeModel       `tfsdk:"http"`
-	Command           *commandProbeModel    `tfsdk:"command"`
-	Prometheus        *prometheusProbeModel `tfsdk:"prometheus"`
-	Kubernetes        *kubernetesProbeModel `tfsdk:"kubernetes"`
+	ProjectID       types.String          `tfsdk:"project_id"`
+	Name            types.String          `tfsdk:"name"`
+	Description     types.String          `tfsdk:"description"`
+	Tags            types.Set             `tfsdk:"tags"`
+	Timeout         types.String          `tfsdk:"timeout"`
+	Interval        types.String          `tfsdk:"interval"`
+	Attempts        types.Int64           `tfsdk:"attempts"`
+	PollingInterval types.String          `tfsdk:"polling_interval"`
+	InitialDelay    types.String          `tfsdk:"initial_delay"`
+	StopOnFailure   types.Bool            `tfsdk:"stop_on_failure"`
+	HTTP            *httpProbeModel       `tfsdk:"http"`
+	Command         *commandProbeModel    `tfsdk:"command"`
+	Prometheus      *prometheusProbeModel `tfsdk:"prometheus"`
+	Kubernetes      *kubernetesProbeModel `tfsdk:"kubernetes"`
 }
 
 type httpProbeModel struct {
-	URL                types.String `tfsdk:"url"`
-	InsecureSkipVerify types.Bool   `tfsdk:"insecure_skip_verify"`
-	Method             types.String `tfsdk:"method"`
-	Criteria           types.String `tfsdk:"criteria"`
-	ResponseCode       types.String `tfsdk:"response_code"`
-	ContentType        types.String `tfsdk:"content_type"`
-	Body               types.String `tfsdk:"body"`
-	BodyPath           types.String `tfsdk:"body_path"`
+	URL          types.String `tfsdk:"url"`
+	Method       types.String `tfsdk:"method"`
+	Criteria     types.String `tfsdk:"criteria"`
+	ResponseCode types.String `tfsdk:"response_code"`
 }
 
 type comparatorModel struct {
@@ -80,10 +77,11 @@ type commandProbeModel struct {
 }
 
 type prometheusProbeModel struct {
-	Endpoint   types.String     `tfsdk:"endpoint"`
-	Query      types.String     `tfsdk:"query"`
-	QueryPath  types.String     `tfsdk:"query_path"`
-	Comparator *comparatorModel `tfsdk:"comparator"`
+	Endpoint  types.String `tfsdk:"endpoint"`
+	Query     types.String `tfsdk:"query"`
+	QueryPath types.String `tfsdk:"query_path"`
+	Criteria  types.String `tfsdk:"criteria"`
+	Value     types.String `tfsdk:"value"`
 }
 
 type kubernetesProbeModel struct {
@@ -91,13 +89,12 @@ type kubernetesProbeModel struct {
 	Version       types.String `tfsdk:"version"`
 	Resource      types.String `tfsdk:"resource"`
 	Namespace     types.String `tfsdk:"namespace"`
-	ResourceNames types.String `tfsdk:"resource_names"`
 	FieldSelector types.String `tfsdk:"field_selector"`
 	LabelSelector types.String `tfsdk:"label_selector"`
 	Operation     types.String `tfsdk:"operation"`
 }
 
-// What the agent understands. Litmus itself accepts anything.
+// What the agent understands, with these exact letters. Litmus itself accepts anything.
 var (
 	numberCriteria = []string{"==", "!=", ">=", "<=", ">", "<", "oneOf", "between"}
 	stringCriteria = []string{"equal", "notEqual", "contains", "matches", "notMatches", "oneOf"}
@@ -130,20 +127,22 @@ func (r *probeResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 	requiredDuration := func(description string) schema.StringAttribute {
 		return schema.StringAttribute{Description: description, Required: true, Validators: []validator.String{durationValidator{}}}
 	}
+	const list = " `oneOf` and `between` take values separated by commas, such as `"
+	numbers := "one of `" + strings.Join(numberCriteria, "`, `") + "`."
 	comparator := schema.SingleNestedAttribute{
-		Description: "What to compare the result with.",
+		Description: "What to compare the output with.",
 		Required:    true,
 		Attributes: map[string]schema.Attribute{
 			"type": schema.StringAttribute{
-				Description: "Type of the result: `string`, `int` or `float`.",
+				Description: "Type of the output: `string`, `int` or `float`.",
 				Required:    true,
 				Validators:  []validator.String{stringvalidator.OneOf("string", "int", "float")},
 			},
 			"criteria": schema.StringAttribute{
-				Description: "For numbers, one of `" + strings.Join(numberCriteria, "`, `") + "`. For strings, one of `" + strings.Join(stringCriteria, "`, `") + "`.",
+				Description: "For numbers, " + numbers + " For strings, one of `" + strings.Join(stringCriteria, "`, `") + "`.",
 				Required:    true,
 			},
-			"value": schema.StringAttribute{Description: "Expected value.", Required: true},
+			"value": schema.StringAttribute{Description: "Expected value." + list + "1,2`.", Required: true},
 		},
 	}
 	kind := func(description string, attributes map[string]schema.Attribute, validators ...validator.Object) schema.SingleNestedAttribute {
@@ -163,7 +162,8 @@ func (r *probeResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 
 	resp.Schema = schema.Schema{
 		Description: "Manages a probe of a project, which checks a hypothesis about the system while a fault runs. " +
-			"It needs exactly one of `http`, `command`, `prometheus` and `kubernetes`. Changing which one creates a new probe.",
+			"It needs exactly one of `http`, `command`, `prometheus` and `kubernetes`. Changing which one creates a new probe. " +
+			"The settings that Litmus accepts but does not pass to its agent are not supported.",
 		Attributes: map[string]schema.Attribute{
 			"project_id": schema.StringAttribute{
 				Description:   "ID of the project it belongs to. Changing it creates a new probe.",
@@ -191,18 +191,12 @@ func (r *probeResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 				Default:     setdefault.StaticValue(types.SetValueMust(types.StringType, nil)),
 				Validators:  []validator.Set{setvalidator.NoNullValues(), setvalidator.ValueStringsAre(notEmpty...)},
 			},
-			"timeout":            requiredDuration("How long each check can take, such as `5s`."),
-			"interval":           requiredDuration("Time between attempts, such as `2s`."),
-			"polling_interval":   optionalDuration("Time between checks in the continuous modes, such as `1s`."),
-			"initial_delay":      optionalDuration("Time to wait before the first check, such as `10s`. Litmus does not support it with `kubernetes`."),
-			"evaluation_timeout": optionalDuration("How long to evaluate the probe for, such as `1m`."),
+			"timeout":          requiredDuration("How long each check can take, such as `5s`."),
+			"interval":         requiredDuration("Time between attempts, such as `2s`."),
+			"polling_interval": optionalDuration("Time between checks in the continuous modes, such as `1s`."),
+			"initial_delay":    optionalDuration("Time to wait before the first check, such as `10s`. Only for `command` and `prometheus`."),
 			"attempts": schema.Int64Attribute{
 				Description: "How many times to try before the check fails.",
-				Optional:    true,
-				Validators:  []validator.Int64{int64validator.Between(1, 1<<31-1)},
-			},
-			"retries": schema.Int64Attribute{
-				Description: "How many times to repeat a failed check.",
 				Optional:    true,
 				Validators:  []validator.Int64{int64validator.Between(1, 1<<31-1)},
 			},
@@ -214,26 +208,25 @@ func (r *probeResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 			},
 			"http": kind("Checks the status of the response of a URL.", map[string]schema.Attribute{
 				"url": required("URL to request."),
-				"insecure_skip_verify": schema.BoolAttribute{
-					Description: "Whether to accept any TLS certificate. `false` by default.",
+				"method": schema.StringAttribute{
+					Description: "Only `GET`, the default. Litmus does not pass the body of a `POST` to its agent, so those always fail.",
 					Optional:    true,
 					Computed:    true,
-					Default:     booldefault.StaticBool(false),
-				},
-				"method": schema.StringAttribute{
-					Description: "Either `GET` or `POST`.",
-					Required:    true,
-					Validators:  []validator.String{stringvalidator.OneOf("GET", "POST")},
+					Default:     stringdefault.StaticString("GET"),
+					Validators:  []validator.String{stringvalidator.OneOf("GET")},
 				},
 				"criteria": schema.StringAttribute{
-					Description: "How to compare the status: one of `" + strings.Join(numberCriteria, "`, `") + "`.",
+					Description: "How to compare the status: " + numbers,
 					Required:    true,
-					Validators:  []validator.String{stringvalidator.OneOfCaseInsensitive(numberCriteria...)},
+					Validators:  []validator.String{stringvalidator.OneOf(numberCriteria...)},
 				},
-				"response_code": required("Expected status, such as `200`."),
-				"content_type":  optional("Content type of a `POST`. Litmus does not tell it, so changes made outside Terraform go unnoticed."),
-				"body":          optional("Body of a `POST`. Litmus does not tell it, so changes made outside Terraform go unnoticed."),
-				"body_path":     optional("File with the body of a `POST`, instead of `body`. Litmus does not tell it, so changes made outside Terraform go unnoticed."),
+				"response_code": schema.StringAttribute{
+					Description: "Expected status, such as `200`." + list + "200,201`.",
+					Required:    true,
+					Validators: []validator.String{stringvalidator.RegexMatches(
+						regexp.MustCompile(`^\d{3}(,\d{3})*$`), "must be a status, or several separated by commas without spaces",
+					)},
+				},
 			}, objectvalidator.ExactlyOneOf(
 				path.MatchRoot("http"), path.MatchRoot("command"), path.MatchRoot("prometheus"), path.MatchRoot("kubernetes"),
 			)),
@@ -250,27 +243,34 @@ func (r *probeResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 			"prometheus": kind("Checks the result of a Prometheus query. It needs either `query` or `query_path`.", map[string]schema.Attribute{
 				"endpoint": required("URL of Prometheus."),
 				"query": schema.StringAttribute{
-					Description: "Query to run.",
+					Description: "Query to run. Use single quotes in it, such as `up{job='api'}`, because the agent runs it in a shell between double quotes.",
 					Optional:    true,
-					Validators: append([]validator.String{stringvalidator.ExactlyOneOf(
-						path.MatchRelative().AtParent().AtName("query"), path.MatchRelative().AtParent().AtName("query_path"),
-					)}, notEmpty...),
+					Validators: []validator.String{
+						stringvalidator.ExactlyOneOf(
+							path.MatchRelative().AtParent().AtName("query"), path.MatchRelative().AtParent().AtName("query_path"),
+						),
+						stringvalidator.RegexMatches(regexp.MustCompile("^[^\"`]+$"), "must not be empty or have double quotes or backquotes, which the shell of the agent takes. Use single quotes"),
+					},
 				},
-				"query_path": optional("File with the query."),
-				"comparator": comparator,
+				"query_path": optional("File with the query, in the pod of the fault."),
+				"criteria": schema.StringAttribute{
+					Description: "How to compare the result, which is always a number: " + numbers,
+					Required:    true,
+					Validators:  []validator.String{stringvalidator.OneOf(numberCriteria...)},
+				},
+				"value": required("Expected value." + list + "0.5,1`."),
 			}),
-			"kubernetes": kind("Checks, creates or deletes Kubernetes resources.", map[string]schema.Attribute{
+			"kubernetes": kind("Checks or deletes the Kubernetes resources that match the selectors.", map[string]schema.Attribute{
 				"group":          optional("API group of the resource, such as `apps`. Leave it out for the core one."),
 				"version":        required("API version of the resource, such as `v1`."),
 				"resource":       required("Plural name of the kind of resource, such as `deployments`."),
 				"namespace":      optional("Namespace of the resource."),
-				"resource_names": optional("Names of the resources, separated by commas."),
-				"field_selector": optional("Field selector of the resources."),
+				"field_selector": optional("Field selector of the resources. `metadata.name=x` selects one by its name."),
 				"label_selector": optional("Label selector of the resources."),
 				"operation": schema.StringAttribute{
-					Description: "One of `present`, `absent`, `create` and `delete`.",
+					Description: "One of `present`, `absent` and `delete`, which deletes every match and needs a selector.",
 					Required:    true,
-					Validators:  []validator.String{stringvalidator.OneOf("present", "absent", "create", "delete")},
+					Validators:  []validator.String{stringvalidator.OneOf("present", "absent", "delete")},
 				},
 			}),
 		},
@@ -286,48 +286,36 @@ func (r *probeResource) ValidateConfig(ctx context.Context, req resource.Validat
 	}
 	isSet := func(value types.String) bool { return !value.IsNull() && !value.IsUnknown() }
 
-	http := path.Root("http")
-	if get(http.AtName("method")).ValueString() == "GET" {
-		for _, name := range []string{"content_type", "body", "body_path"} {
-			if isSet(get(http.AtName(name))) {
-				resp.Diagnostics.AddAttributeError(http.AtName(name), "Unexpected "+name, "It has no use when `method` is \"GET\".")
-			}
-		}
-	}
-	if isSet(get(http.AtName("body"))) && isSet(get(http.AtName("body_path"))) {
-		resp.Diagnostics.AddAttributeError(http.AtName("body_path"), "Unexpected body_path", "Use either `body` or `body_path`.")
-	}
-
-	for _, kind := range []string{"command", "prometheus"} {
-		comparator := path.Root(kind).AtName("comparator")
-		kind, criteria := get(comparator.AtName("type")), get(comparator.AtName("criteria"))
-		if !isSet(kind) || !isSet(criteria) {
-			continue
-		}
+	comparator := path.Root("command").AtName("comparator")
+	kind, criteria := get(comparator.AtName("type")), get(comparator.AtName("criteria"))
+	if isSet(kind) && isSet(criteria) {
 		allowed := numberCriteria
 		if kind.ValueString() == "string" {
 			allowed = stringCriteria
 		}
-		if !containsFold(allowed, criteria.ValueString()) {
+		if !slices.Contains(allowed, criteria.ValueString()) {
 			resp.Diagnostics.AddAttributeError(comparator.AtName("criteria"), "Invalid criteria",
 				"With the type \""+kind.ValueString()+"\" it has to be one of: "+strings.Join(allowed, ", ")+".")
 		}
 	}
 
-	var kubernetes types.Object
-	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("kubernetes"), &kubernetes)...)
-	if !kubernetes.IsNull() && !kubernetes.IsUnknown() && isSet(get(path.Root("initial_delay"))) {
-		resp.Diagnostics.AddAttributeError(path.Root("initial_delay"), "Unexpected initial_delay", "Litmus does not support it with `kubernetes`.")
+	kubernetes := path.Root("kubernetes")
+	if get(kubernetes.AtName("operation")).ValueString() == "delete" &&
+		get(kubernetes.AtName("field_selector")).IsNull() && get(kubernetes.AtName("label_selector")).IsNull() {
+		resp.Diagnostics.AddAttributeError(kubernetes.AtName("operation"), "Missing selector",
+			"Without `field_selector` or `label_selector`, it would delete every resource of that kind.")
 	}
-}
 
-func containsFold(list []string, value string) bool {
-	for _, item := range list {
-		if strings.EqualFold(item, value) {
-			return true
+	if isSet(get(path.Root("initial_delay"))) {
+		for _, name := range []string{"http", "kubernetes"} {
+			var block types.Object
+			resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root(name), &block)...)
+			if !block.IsNull() && !block.IsUnknown() {
+				resp.Diagnostics.AddAttributeError(path.Root("initial_delay"), "Unexpected initial_delay",
+					"Litmus does not pass it to the agent with `"+name+"`.")
+			}
 		}
 	}
-	return false
 }
 
 func (r *probeResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -384,8 +372,14 @@ func (r *probeResource) Update(ctx context.Context, req resource.UpdateRequest, 
 		resp.Diagnostics.AddError("Error updating Litmus Chaos Probe", "Could not update the probe: "+err.Error())
 		return
 	}
-	if probe, err := r.find(ctx, plan); err == nil && probe != nil {
-		plan.checkSource(probe, &resp.Diagnostics)
+	if plan.Command != nil {
+		probe, err := r.find(ctx, plan)
+		if err == nil && probe != nil {
+			plan.checkSource(probe, &resp.Diagnostics)
+		} else if err != nil {
+			resp.Diagnostics.AddAttributeWarning(path.Root("command").AtName("source"), "Could not check the source",
+				"The probe was updated, but Litmus may have ignored part of its source: "+err.Error())
+		}
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
@@ -440,27 +434,18 @@ func (m *probeResourceModel) spec(ctx context.Context, diags *diag.Diagnostics) 
 	spec := litmus.ProbeSpec{Name: m.Name.ValueString(), Description: m.Description.ValueString()}
 	diags.Append(m.Tags.ElementsAs(ctx, &spec.Tags, false)...)
 	settings := litmus.ProbeSettings{
-		Timeout:           m.Timeout.ValueString(),
-		Interval:          m.Interval.ValueString(),
-		Attempts:          int(m.Attempts.ValueInt64()),
-		Retries:           int(m.Retries.ValueInt64()),
-		PollingInterval:   m.PollingInterval.ValueString(),
-		InitialDelay:      m.InitialDelay.ValueString(),
-		EvaluationTimeout: m.EvaluationTimeout.ValueString(),
-		StopOnFailure:     m.StopOnFailure.ValueBool(),
+		Timeout:         m.Timeout.ValueString(),
+		Interval:        m.Interval.ValueString(),
+		Attempts:        int(m.Attempts.ValueInt64()),
+		PollingInterval: m.PollingInterval.ValueString(),
+		InitialDelay:    m.InitialDelay.ValueString(),
+		StopOnFailure:   m.StopOnFailure.ValueBool(),
 	}
 	switch {
 	case m.HTTP != nil:
-		probe := litmus.HTTPProbe{ProbeSettings: settings, URL: m.HTTP.URL.ValueString(), InsecureSkipVerify: m.HTTP.InsecureSkipVerify.ValueBool()}
-		if m.HTTP.Method.ValueString() == "GET" {
-			probe.Method.Get = &litmus.HTTPGet{Criteria: m.HTTP.Criteria.ValueString(), ResponseCode: m.HTTP.ResponseCode.ValueString()}
-		} else {
-			probe.Method.Post = &litmus.HTTPPost{
-				Criteria: m.HTTP.Criteria.ValueString(), ResponseCode: m.HTTP.ResponseCode.ValueString(),
-				ContentType: m.HTTP.ContentType.ValueString(), Body: m.HTTP.Body.ValueString(), BodyPath: m.HTTP.BodyPath.ValueString(),
-			}
-		}
-		spec.HTTP = &probe
+		spec.HTTP = &litmus.HTTPProbe{ProbeSettings: settings, URL: m.HTTP.URL.ValueString(), Method: litmus.HTTPMethod{
+			Get: &litmus.HTTPGet{Criteria: m.HTTP.Criteria.ValueString(), ResponseCode: m.HTTP.ResponseCode.ValueString()},
+		}}
 	case m.Command != nil:
 		spec.Command = &litmus.CommandProbe{
 			ProbeSettings: settings, Command: m.Command.Command.ValueString(),
@@ -469,13 +454,15 @@ func (m *probeResourceModel) spec(ctx context.Context, diags *diag.Diagnostics) 
 	case m.Prometheus != nil:
 		spec.Prometheus = &litmus.PrometheusProbe{
 			ProbeSettings: settings, Endpoint: m.Prometheus.Endpoint.ValueString(), Query: m.Prometheus.Query.ValueString(),
-			QueryPath: m.Prometheus.QueryPath.ValueString(), Comparator: m.Prometheus.Comparator.value(),
+			QueryPath: m.Prometheus.QueryPath.ValueString(),
+			// The agent ignores the type.
+			Comparator: litmus.Comparator{Type: "float", Criteria: m.Prometheus.Criteria.ValueString(), Value: m.Prometheus.Value.ValueString()},
 		}
 	case m.Kubernetes != nil:
 		k := m.Kubernetes
 		spec.Kubernetes = &litmus.KubernetesProbe{
 			ProbeSettings: settings, Group: k.Group.ValueString(), Version: k.Version.ValueString(), Resource: k.Resource.ValueString(),
-			Namespace: k.Namespace.ValueString(), ResourceNames: k.ResourceNames.ValueString(), FieldSelector: k.FieldSelector.ValueString(),
+			Namespace: k.Namespace.ValueString(), FieldSelector: k.FieldSelector.ValueString(),
 			LabelSelector: k.LabelSelector.ValueString(), Operation: k.Operation.ValueString(),
 		}
 	}
@@ -493,19 +480,13 @@ func (m *probeResourceModel) set(ctx context.Context, probe *litmus.Probe) diag.
 	switch {
 	case probe.HTTP != nil:
 		settings = probe.HTTP.ProbeSettings
-		m.HTTP = &httpProbeModel{
-			URL: types.StringValue(probe.HTTP.URL), InsecureSkipVerify: types.BoolValue(probe.HTTP.InsecureSkipVerify),
-		}
+		m.HTTP = &httpProbeModel{URL: types.StringValue(probe.HTTP.URL)}
 		if get := probe.HTTP.Method.Get; get != nil {
 			m.HTTP.Method = types.StringValue("GET")
 			m.HTTP.Criteria, m.HTTP.ResponseCode = types.StringValue(get.Criteria), types.StringValue(get.ResponseCode)
 		} else if post := probe.HTTP.Method.Post; post != nil {
-			m.HTTP.Method = types.StringValue("POST")
+			m.HTTP.Method = types.StringValue("POST") // the next plan changes it
 			m.HTTP.Criteria, m.HTTP.ResponseCode = types.StringValue(post.Criteria), types.StringValue(post.ResponseCode)
-			// Litmus does not return the rest.
-			if previous.HTTP != nil {
-				m.HTTP.ContentType, m.HTTP.Body, m.HTTP.BodyPath = previous.HTTP.ContentType, previous.HTTP.Body, previous.HTTP.BodyPath
-			}
 		}
 	case probe.Command != nil:
 		settings = probe.Command.ProbeSettings
@@ -520,14 +501,15 @@ func (m *probeResourceModel) set(ctx context.Context, probe *litmus.Probe) diag.
 		settings = probe.Prometheus.ProbeSettings
 		m.Prometheus = &prometheusProbeModel{
 			Endpoint: types.StringValue(probe.Prometheus.Endpoint), Query: textOrNull(probe.Prometheus.Query),
-			QueryPath: textOrNull(probe.Prometheus.QueryPath), Comparator: newComparatorModel(probe.Prometheus.Comparator),
+			QueryPath: textOrNull(probe.Prometheus.QueryPath), Criteria: types.StringValue(probe.Prometheus.Comparator.Criteria),
+			Value: types.StringValue(probe.Prometheus.Comparator.Value),
 		}
 	case probe.Kubernetes != nil:
 		k := probe.Kubernetes
 		settings = k.ProbeSettings
 		m.Kubernetes = &kubernetesProbeModel{
 			Group: textOrNull(k.Group), Version: types.StringValue(k.Version), Resource: types.StringValue(k.Resource),
-			Namespace: textOrNull(k.Namespace), ResourceNames: textOrNull(k.ResourceNames), FieldSelector: textOrNull(k.FieldSelector),
+			Namespace: textOrNull(k.Namespace), FieldSelector: textOrNull(k.FieldSelector),
 			LabelSelector: textOrNull(k.LabelSelector), Operation: types.StringValue(k.Operation),
 		}
 	default:
@@ -537,22 +519,31 @@ func (m *probeResourceModel) set(ctx context.Context, probe *litmus.Probe) diag.
 
 	m.Timeout = types.StringValue(settings.Timeout)
 	m.Interval = types.StringValue(settings.Interval)
-	m.Attempts = numberOrNull(settings.Attempts)
-	m.Retries = numberOrNull(settings.Retries)
+	m.Attempts = numberOrNull(cmp.Or(settings.Attempts, settings.Retries)) // as the agent does
 	m.PollingInterval = textOrNull(settings.PollingInterval)
 	m.InitialDelay = textOrNull(settings.InitialDelay)
-	m.EvaluationTimeout = textOrNull(settings.EvaluationTimeout)
 	m.StopOnFailure = types.BoolValue(settings.StopOnFailure)
 	return diags
 }
 
-// checkSource warns about the parts of the source that Litmus ignores without an error.
+// checkSource warns about the parts of the source that Litmus ignores without an error. It
+// does not show values, which can be secrets.
 func (m *probeResourceModel) checkSource(probe *litmus.Probe, diags *diag.Diagnostics) {
 	if m.Command == nil || probe.Command == nil || isSameJSON(m.Command.Source.ValueString(), probe.Command.Source) {
 		return
 	}
+	var sent, kept map[string]any
+	_ = json.Unmarshal([]byte(m.Command.Source.ValueString()), &sent) // validated
+	_ = json.Unmarshal([]byte(probe.Command.Source), &kept)
+	var fields []string
+	for name, value := range sent {
+		if !reflect.DeepEqual(withoutEmpty(value), withoutEmpty(kept[name])) {
+			fields = append(fields, name)
+		}
+	}
+	slices.Sort(fields)
 	diags.AddAttributeWarning(path.Root("command").AtName("source"), "Litmus ignored part of the source",
-		"Check the names of its fields, or Terraform will plan to change it every time. Litmus kept: "+probe.Command.Source)
+		"It did not keep all of: "+strings.Join(fields, ", ")+". Check the names of the fields, or Terraform will plan to change it every time.")
 }
 
 func (m *comparatorModel) value() litmus.Comparator {

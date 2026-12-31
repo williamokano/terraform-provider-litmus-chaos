@@ -20,6 +20,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	litmus "github.com/williamokano/litmus-chaos-thin-client"
+	"golang.org/x/crypto/ssh"
 )
 
 var (
@@ -94,9 +95,10 @@ func (r *hubResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 			"name": schema.StringAttribute{
 				Description: "Name of the hub. It has to be unique in the project.",
 				Required:    true,
-				Validators: []validator.String{stringvalidator.RegexMatches(
-					regexp.MustCompile(`^[^/]+$`), "must not be empty or have slashes, because Litmus uses it as a folder",
-				)},
+				Validators: []validator.String{
+					stringvalidator.RegexMatches(regexp.MustCompile(`^[^/]+$`), "must not be empty or have slashes, because Litmus uses it as a folder"),
+					stringvalidator.NoneOf(".", ".."),
+				},
 			},
 			"url": schema.StringAttribute{
 				Description: "URL of the git repository.",
@@ -104,7 +106,7 @@ func (r *hubResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 				Validators:  notEmpty,
 			},
 			"branch": schema.StringAttribute{
-				Description: "Branch of the repository.",
+				Description: "Branch of the repository. Litmus also takes a tag, but then it cannot update the hub.",
 				Required:    true,
 				Validators:  notEmpty,
 			},
@@ -153,11 +155,11 @@ func (r *hubResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 				Validators:  notEmpty,
 			},
 			"ssh_private_key_wo": schema.StringAttribute{
-				Description: "Private SSH key for the repository." + secret,
+				Description: "Private SSH key for the repository, without a passphrase." + secret,
 				Optional:    true,
 				Sensitive:   true,
 				WriteOnly:   true,
-				Validators:  notEmpty,
+				Validators:  []validator.String{sshKeyValidator{}},
 			},
 			"credentials_wo_version": schema.Int64Attribute{
 				Description: "Change it, for example to the next number, to send a new password, token or key to Litmus.",
@@ -223,34 +225,39 @@ func (r *hubResource) Create(ctx context.Context, req resource.CreateRequest, re
 	// Litmus reports success when it cannot clone the repository. With an error, Terraform
 	// marks the hub as tainted, and the next apply replaces it.
 	plan.ID = types.StringValue(id)
-	if err := r.check(ctx, plan); err != nil {
+	broken, err := r.check(ctx, plan)
+	if err != nil {
+		resp.Diagnostics.AddWarning("Could not check the Litmus Chaos Hub",
+			"Litmus saved the hub, but may not have a copy of the repository. The next plan will tell. "+err.Error())
+	}
+	if broken != nil {
 		plan.Available = types.BoolValue(false)
-		resp.Diagnostics.AddError("Error creating Litmus Chaos Hub", "Litmus saved the hub, but it does not work: "+err.Error())
+		resp.Diagnostics.AddError("Error creating Litmus Chaos Hub", "Litmus saved the hub, but it does not work: "+broken.Error())
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-// check returns an error unless Litmus has a copy of the repository.
-func (r *hubResource) check(ctx context.Context, m hubResourceModel) error {
+// check returns why a hub does not work, or nil if it does. It fails when it cannot tell.
+func (r *hubResource) check(ctx context.Context, m hubResourceModel) (broken, err error) {
 	hub, err := r.find(ctx, m)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if hub == nil {
-		return errors.New("it was deleted outside Terraform")
+		return errors.New("it was deleted outside Terraform"), nil
 	}
 	if hub.IsAvailable {
-		return nil
+		return nil, nil
 	}
 	// This tries again, and unlike the creation, it tells what went wrong.
 	if err := r.client.SyncHub(ctx, m.ProjectID.ValueString(), m.ID.ValueString()); err != nil {
-		return err
+		return err, nil
 	}
 	hub, err = r.find(ctx, m)
 	if err == nil && (hub == nil || !hub.IsAvailable) {
-		err = errors.New("there is no copy of the repository in Litmus")
+		broken = errors.New("there is no copy of the repository in Litmus")
 	}
-	return err
+	return broken, err
 }
 
 func (r *hubResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -280,22 +287,43 @@ func (r *hubResource) Read(ctx context.Context, req resource.ReadRequest, resp *
 }
 
 func (r *hubResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var plan, config hubResourceModel
+	var plan, state, config hubResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
 	spec := plan.spec(ctx, config, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
+	if !plan.Name.Equal(state.Name) {
+		// Litmus only checks this when it creates hubs, and would mix the files of both.
+		hubs, err := r.client.ListHubs(ctx, plan.ProjectID.ValueString(), litmus.ListHubsRequest{})
+		if err != nil {
+			resp.Diagnostics.AddError("Error updating Litmus Chaos Hub", "Could not check that the name is free: "+err.Error())
+			return
+		}
+		for _, hub := range hubs {
+			if hub.Name == spec.Name && hub.ID != plan.ID.ValueString() {
+				resp.Diagnostics.AddAttributeError(path.Root("name"), "Error updating Litmus Chaos Hub",
+					"The project has another hub with the name \""+hub.Name+"\".")
+				return
+			}
+		}
+	}
+
 	err := r.client.UpdateHub(ctx, plan.ProjectID.ValueString(), plan.ID.ValueString(), spec)
 	if err == nil {
-		err = r.check(ctx, plan)
+		var checkErr error
+		if err, checkErr = r.check(ctx, plan); checkErr != nil {
+			resp.Diagnostics.AddWarning("Could not check the Litmus Chaos Hub",
+				"Litmus updated the hub, but may not have a copy of the repository. The next plan will tell. "+checkErr.Error())
+		}
 	}
 	if err != nil {
 		// Terraform keeps the previous state, so the next apply tries again.
 		resp.Diagnostics.AddError("Error updating Litmus Chaos Hub",
-			"Could not update the hub: "+err.Error()+"\n\nThe hub may not work until it is updated successfully.")
+			"Could not update the hub: "+err.Error()+"\n\nThe hub may not work until it is updated successfully. If its branch is a tag, use a branch, because Litmus cannot update it.")
 		return
 	}
 
@@ -379,4 +407,23 @@ func (m *hubResourceModel) set(ctx context.Context, hub *litmus.Hub) diag.Diagno
 	m.Available = types.BoolValue(hub.IsAvailable)
 	m.Tags, diags = tagSet(ctx, hub.Tags)
 	return diags
+}
+
+// sshKeyValidator refuses the keys that Litmus cannot read, because it would keep using its
+// copy of the repository without saying so.
+type sshKeyValidator struct{}
+
+func (sshKeyValidator) Description(context.Context) string {
+	return "must be a private SSH key without a passphrase"
+}
+
+func (v sshKeyValidator) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
+
+func (v sshKeyValidator) ValidateString(ctx context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if _, err := ssh.ParsePrivateKey([]byte(req.ConfigValue.ValueString())); err != nil {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid SSH key", "It "+v.Description(ctx)+": "+err.Error())
+	}
 }

@@ -1,12 +1,16 @@
 package provider
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"regexp"
+	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -38,31 +42,24 @@ resource "litmus-chaos_probe" "test" {
   description        = "Described"
   tags               = ["b", "a"]
   attempts           = 2
-  retries            = 3
   polling_interval   = "500ms"
-  evaluation_timeout = "1m"
   stop_on_failure    = true
 `
 		get = `
   timeout = "5s"
   http = {
     url           = "http://example.com"
-    method        = "GET"
     criteria      = "=="
     response_code = "200"
   }`
-		post = `
-  initial_delay = "4s"
+		oneOf = `
   http = {
-    url                  = "https://example.com"
-    insecure_skip_verify = true
-    method               = "POST"
-    criteria             = "oneOf"
-    response_code        = "[200,201]"
-    content_type         = "text/plain"
-    body                 = "hello"
+    url           = "https://example.com"
+    criteria      = "oneOf"
+    response_code = "200,201"
   }`
 		command = `
+  initial_delay = "4s"
   command = {
     command    = "echo 1"
     comparator = { type = "int", criteria = ">=", value = "1" }
@@ -72,7 +69,8 @@ resource "litmus-chaos_probe" "test" {
   prometheus = {
     endpoint   = "http://prometheus"
     query      = "up"
-    comparator = { type = "float", criteria = "==", value = "1" }
+    criteria   = "=="
+    value      = "1"
   }`
 		kubernetes = `
   kubernetes = {
@@ -80,7 +78,6 @@ resource "litmus-chaos_probe" "test" {
     version        = "v1"
     resource       = "deployments"
     namespace      = "default"
-    resource_names = "a,b"
     label_selector = "app=a"
     operation      = "present"
   }`
@@ -117,9 +114,19 @@ resource "litmus-chaos_probe" "test" {
 			invalid(`timeout = "5s"`, `one\s+\(and\s+only\s+one\)`),
 			invalid(`timeout = "5s"`+prometheus+kubernetes, `one\s+\(and\s+only\s+one\)`),
 			invalid(`timeout = "5s"`+"\n"+`initial_delay = "1s"`+kubernetes, "Unexpected initial_delay"),
+			invalid(`timeout = "5s"`+"\n"+`initial_delay = "1s"`+oneOf, "Unexpected initial_delay"),
 			invalid(`
   timeout = "5s"
-  http = { url = "http://x", method = "GET", criteria = "==", response_code = "200", body = "x" }`, "Unexpected body"),
+  http = { url = "http://x", method = "POST", criteria = "==", response_code = "200" }`, "GET"),
+			invalid(`
+  timeout = "5s"
+  http = { url = "http://x", criteria = "oneOf", response_code = "[200,201]" }`, "commas"),
+			invalid(`
+  timeout = "5s"
+  kubernetes = { version = "v1", resource = "pods", namespace = "prod", operation = "delete" }`, "Missing selector"),
+			invalid(`
+  timeout = "5s"
+  prometheus = { endpoint = "x", query = "up{a=\"b\"}", criteria = "==", value = "1" }`, "single\\s+quotes"),
 			invalid(`
   timeout = "5s"
   command = { command = "x", comparator = { type = "string", criteria = "==", value = "x" } }`, "Invalid criteria"),
@@ -128,26 +135,26 @@ resource "litmus-chaos_probe" "test" {
   command = { command = "x", source = "[]", comparator = { type = "int", criteria = "==", value = "1" } }`, "Invalid JSON"),
 			invalid(`
   timeout = "5s"
-  prometheus = { endpoint = "x", comparator = { type = "int", criteria = "==", value = "1" } }`, `one\s+\(and\s+only\s+one\)`),
+  prometheus = { endpoint = "x", criteria = "==", value = "1" }`, `one\s+\(and\s+only\s+one\)`),
 			{
 				Config: config(get),
 				Check:  inLitmus(litmus.ProbeTypeHTTP, func(p *litmus.Probe) bool { return p.HTTP.Method.Get != nil && p.HTTP.Attempts == 0 }),
 			},
 			imported(),
 			{
-				Config:           config(settings + post),
+				Config:           config(settings + oneOf),
 				ConfigPlanChecks: action(plancheck.ResourceActionUpdate),
 				Check: inLitmus(litmus.ProbeTypeHTTP, func(p *litmus.Probe) bool {
-					return p.HTTP.Method.Post != nil && p.HTTP.Attempts == 2 && p.HTTP.StopOnFailure && len(p.Tags) == 2
+					return p.HTTP.Method.Get.ResponseCode == "200,201" && p.HTTP.Attempts == 2 && p.HTTP.StopOnFailure && len(p.Tags) == 2
 				}),
 			},
-			imported("http.content_type", "http.body"),
+			imported(),
 			{
 				// Attributes left out are cleared.
 				Config:           config(get),
 				ConfigPlanChecks: action(plancheck.ResourceActionUpdate),
 				Check: inLitmus(litmus.ProbeTypeHTTP, func(p *litmus.Probe) bool {
-					return p.HTTP.Method.Get != nil && p.HTTP.Attempts == 0 && p.HTTP.InitialDelay == "" && len(p.Tags) == 0
+					return p.HTTP.Method.Get != nil && p.HTTP.Attempts == 0 && p.HTTP.PollingInterval == "" && len(p.Tags) == 0
 				}),
 			},
 			{
@@ -225,6 +232,109 @@ func TestProbeFailures(t *testing.T) {
 				t.Errorf("delete: %v", deleted.Diagnostics)
 			}
 		})
+	}
+}
+
+// Every setting has to reach the agent, because Litmus drops some without an error.
+func TestAccProbeManifest(t *testing.T) {
+	client := testAccUserClient(t, testAccClient(t))
+	project, err := client.CreateProject(t.Context(), litmus.CreateProjectRequest{Name: acctest.RandomWithPrefix("tf-acc")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := client.DeleteProject(context.WithoutCancel(t.Context()), project.ID); err != nil {
+			t.Error(err)
+		}
+	})
+	text := types.StringValue
+	comparator := &comparatorModel{Type: text("string"), Criteria: text("contains"), Value: text("the value")}
+	tests := map[string]struct {
+		set  func(m *probeResourceModel)
+		want []string
+	}{
+		"http": {
+			func(m *probeResourceModel) {
+				m.HTTP = &httpProbeModel{URL: text("the url"), Method: text("GET"), Criteria: text("oneOf"), ResponseCode: text("200,201")}
+			}, []string{"the url", "get", "oneOf", "200,201"},
+		},
+		"command": {
+			func(m *probeResourceModel) {
+				m.InitialDelay = text("13s")
+				m.Command = &commandProbeModel{Command: text("the command"), Comparator: comparator, Source: text(`{"image":"the image"}`)}
+			}, []string{"13s", "the command", "string", "contains", "the value", "the image"},
+		},
+		"prometheus": {
+			func(m *probeResourceModel) {
+				m.InitialDelay = text("13s")
+				m.Prometheus = &prometheusProbeModel{Endpoint: text("the endpoint"), Query: text("the query"), Criteria: text("!="), Value: text("0.5")}
+			}, []string{"13s", "the endpoint", "the query", "!=", "0.5"},
+		},
+		"prometheus with a file": {
+			func(m *probeResourceModel) {
+				m.Prometheus = &prometheusProbeModel{Endpoint: text("the endpoint"), QueryPath: text("the path"), Criteria: text("=="), Value: text("1")}
+			}, []string{"the path"},
+		},
+		"kubernetes": {
+			func(m *probeResourceModel) {
+				m.Kubernetes = &kubernetesProbeModel{
+					Group: text("the group"), Version: text("v7"), Resource: text("the resource"), Namespace: text("the namespace"),
+					FieldSelector: text("field=1"), LabelSelector: text("label=1"), Operation: text("delete"),
+				}
+			}, []string{"the group", "v7", "the resource", "the namespace", "field=1", "label=1", "delete"},
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			model := probeResourceModel{
+				Name: text(name), Tags: types.SetValueMust(types.StringType, nil), Timeout: text("11s"), Interval: text("12s"),
+				Attempts: types.Int64Value(17), PollingInterval: text("14s"), StopOnFailure: types.BoolValue(true),
+			}
+			test.set(&model)
+			var diags diag.Diagnostics
+			spec := model.spec(t.Context(), &diags)
+			if _, err := client.CreateProbe(t.Context(), project.ID, spec); err != nil || diags.HasError() {
+				t.Fatal(err, diags)
+			}
+			manifest, err := client.GetProbeManifest(t.Context(), project.ID, name, litmus.ProbeModeContinuous)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range append(test.want, "11s", "12s", "14s", "17", `"stopOnFailure":true`) {
+				if !strings.Contains(manifest, want) {
+					t.Errorf("the agent does not get %s: %s", want, manifest)
+				}
+			}
+		})
+	}
+}
+
+// Litmus drops the fields it does not know. The warning has their names, not their values.
+func TestIgnoredSource(t *testing.T) {
+	const kept = `{"name":"name","type":"cmdProbe","kubernetesCMDProperties":{"command":"x","source":"{\"image\":\"x\"}"}}`
+	text := types.StringValue
+	r := &probeResource{client: fakeLitmus(t, map[string]answer{
+		"addProbe":    {body: `{"data":{"addProbe":` + kept + `}}`},
+		"updateProbe": {body: `{"data":{"updateProbe":"ok"}}`},
+		"listProbes":  {body: `{"data":{"listProbes":[` + kept + `]}}`},
+	})}
+	state := stateOf(t, r, probeResourceModel{
+		ProjectID: text("project"), Name: text("name"), Tags: types.SetValueMust(types.StringType, nil),
+		Timeout: text("1s"), Interval: text("1s"),
+		Command: &commandProbeModel{
+			Command: text("x"), Comparator: &comparatorModel{Type: text("int"), Criteria: text("=="), Value: text("1")},
+			Source: text(`{"image":"x","envv":[{"name":"TOKEN","value":"secret"}]}`),
+		},
+	})
+	created := fwresource.CreateResponse{State: state}
+	r.Create(t.Context(), fwresource.CreateRequest{Plan: tfsdk.Plan(state)}, &created)
+	updated := fwresource.UpdateResponse{State: state}
+	r.Update(t.Context(), fwresource.UpdateRequest{Plan: tfsdk.Plan(state), State: state}, &updated)
+	for _, diags := range []diag.Diagnostics{created.Diagnostics, updated.Diagnostics} {
+		got := fmt.Sprint(diags)
+		if diags.HasError() || !strings.Contains(got, "all of: envv.") || strings.Contains(got, "secret") {
+			t.Errorf("diagnostics = %v", got)
+		}
 	}
 }
 
