@@ -229,3 +229,28 @@ func TestReadManifestKeepsWeightWithLabels(t *testing.T) {
 		t.Errorf("got %s, %v", got, err)
 	}
 }
+
+// The provider changes the format of the probes when saving, which is not a difference.
+func TestIsSameManifestAfterFixingProbes(t *testing.T) {
+	const good = `{"name":"web","mode":"SOT"}`
+	for _, schedule := range []string{"", "0 0 * * *"} {
+		original := strings.Replace(workflowYAML("a", "b", schedule, "web"), good, `{"mode":"SOT","name":"web"}`, 1)
+		manifest, err := parseManifest(original)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sent, err := manifest.request()
+		if err != nil {
+			t.Fatal(err)
+		}
+		imported := saved(t, sent, true)
+		if !isSameManifest(imported, original, true) {
+			t.Error("only the format changed")
+		}
+		for _, other := range []string{`{"mode":"EOT","name":"web"}`, `{"mode":"SOT","name":"api"}`} {
+			if isSameManifest(imported, strings.Replace(original, `{"mode":"SOT","name":"web"}`, other, 1), true) {
+				t.Errorf("%s is another probe", other)
+			}
+		}
+	}
+}

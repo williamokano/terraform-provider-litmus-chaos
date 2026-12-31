@@ -335,7 +335,28 @@ func isSameManifest(a, b string, fromLitmus bool) bool {
 		x.withoutAdditions()
 		y.withoutAdditions()
 	}
+	x.parseFaults()
+	y.parseFaults()
 	return reflect.DeepEqual(x, y)
+}
+
+// parseFaults replaces the text of each fault with its content, to compare it. The format
+// can change when saving: see fixProbeReferences.
+func (m experimentManifest) parseFaults() {
+	for _, template := range m.templates() {
+		engine, err := engineOf(template)
+		if engine == nil || err != nil {
+			continue
+		}
+		annotations := at[map[string]any](engine, "metadata", "annotations")
+		text, _ := annotations["probeRef"].(string)
+		var probes any
+		if json.Unmarshal([]byte(text), &probes) == nil {
+			annotations["probeRef"] = probes
+		}
+		artifact, _ := at[[]any](template, "inputs", "artifacts")[0].(map[string]any)
+		at[map[string]any](artifact, "raw")["data"] = engine
+	}
 }
 
 // ignoredFields returns the fields of a manifest that are not in what Litmus saved.
