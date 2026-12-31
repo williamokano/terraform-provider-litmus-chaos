@@ -3,12 +3,12 @@
 page_title: "litmus-chaos_experiment Resource - terraform-provider-litmus-chaos"
 subcategory: ""
 description: |-
-  Manages a chaos experiment. Terraform saves it, but never runs it: run it from Litmus, or give it a schedule and enable it. Litmus only saves experiments while the agent of the infrastructure is connected, so creating and changing them waits up to 5 minutes for it. After deleting an experiment with a schedule, Litmus leaves its CronWorkflow in the cluster, paused.
+  Manages a chaos experiment. Terraform saves it, but never runs it: run it from Litmus, or give it a schedule and enable it. Litmus only saves experiments while the agent of the infrastructure is connected, so creating and changing them waits up to 5 minutes for it. After deleting an experiment with a schedule, Litmus leaves its CronWorkflow in the cluster, paused. Deleting one whose schedule is enabled needs the agent too, to pause it.
 ---
 
 # litmus-chaos_experiment (Resource)
 
-Manages a chaos experiment. Terraform saves it, but never runs it: run it from Litmus, or give it a schedule and enable it. Litmus only saves experiments while the agent of the infrastructure is connected, so creating and changing them waits up to 5 minutes for it. After deleting an experiment with a schedule, Litmus leaves its `CronWorkflow` in the cluster, paused.
+Manages a chaos experiment. Terraform saves it, but never runs it: run it from Litmus, or give it a schedule and enable it. Litmus only saves experiments while the agent of the infrastructure is connected, so creating and changing them waits up to 5 minutes for it. After deleting an experiment with a schedule, Litmus leaves its `CronWorkflow` in the cluster, paused. Deleting one whose schedule is enabled needs the agent too, to pause it.
 
 ## Example Usage
 

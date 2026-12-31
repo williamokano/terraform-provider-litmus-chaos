@@ -62,12 +62,13 @@ func at[T any](value map[string]any, keys ...string) T {
 }
 
 func (m experimentManifest) name() string      { return at[string](m, "metadata", "name") }
+func (m experimentManifest) namespace() string { return at[string](m, "metadata", "namespace") }
 func (m experimentManifest) isScheduled() bool { return at[string](m, "kind") == "CronWorkflow" }
 func (m experimentManifest) schedule() string  { return at[string](m, "spec", "schedule") }
 
 // target is what identifies it in the cluster.
 func (m experimentManifest) target() [3]string {
-	return [3]string{at[string](m, "kind"), at[string](m, "metadata", "namespace"), m.name()}
+	return [3]string{at[string](m, "kind"), m.namespace(), m.name()}
 }
 
 func (m experimentManifest) templates() []map[string]any {
@@ -101,7 +102,7 @@ func (m experimentManifest) check() (probes []string, err error) {
 	if !strings.HasPrefix(at[string](m, "apiVersion"), "argoproj.io/") {
 		return nil, errors.New("its apiVersion has to be argoproj.io/v1alpha1")
 	}
-	if m.name() == "" || at[string](m, "metadata", "namespace") == "" {
+	if m.name() == "" || m.namespace() == "" {
 		return nil, errors.New("it needs metadata.name and metadata.namespace, the one of the agent")
 	}
 	if m.isScheduled() {
@@ -166,7 +167,9 @@ func checkFault(template map[string]any) (probes []string, err error) {
 		return nil, errors.New("the ChaosEngine has no spec.experiments")
 	}
 	for _, experiment := range experiments {
-		if object, _ := experiment.(map[string]any); at[any](object, "spec", "probe") != nil {
+		object, _ := experiment.(map[string]any)
+		probe := at[any](object, "spec", "probe")
+		if list, ok := probe.([]any); probe != nil && (!ok || len(list) > 0) {
 			return nil, errors.New("the ChaosEngine has a probe, which Litmus would create without Terraform: " +
 				"use a litmus-chaos_probe, and refer to it in the annotation probeRef")
 		}
@@ -194,9 +197,14 @@ func checkFault(template map[string]any) (probes []string, err error) {
 	}
 
 	labels := at[map[string]any](template, "metadata", "labels")
-	if weight, ok := labels["weight"]; ok {
-		if number, err := strconv.Atoi(fmt.Sprint(weight)); err != nil || number < 0 {
-			return nil, errors.New("the label weight has to be a number")
+	for name, value := range labels {
+		if _, ok := value.(string); !ok {
+			return nil, fmt.Errorf("the label %q needs quotes around its value", name)
+		}
+	}
+	if weight, ok := labels["weight"].(string); ok {
+		if number, err := strconv.Atoi(weight); err != nil || number < 0 {
+			return nil, errors.New("the label weight has to be a number in quotes, such as \"10\"")
 		}
 	} else if len(labels) > 0 {
 		return nil, errors.New("it has labels without weight, which Litmus would replace: add the label weight, which is \"10\" by default")
@@ -207,6 +215,11 @@ func checkFault(template map[string]any) (probes []string, err error) {
 // request returns the JSON for Litmus. Schedules are always saved as paused, because Litmus
 // sends changes to the agent without the probes. Starting them sends everything.
 func (m experimentManifest) request() (string, error) {
+	for _, template := range m.templates() {
+		if err := fixProbeReferences(template); err != nil {
+			return "", err
+		}
+	}
 	if m.isScheduled() {
 		at[map[string]any](m, "spec")["suspend"] = true
 	}
@@ -214,8 +227,40 @@ func (m experimentManifest) request() (string, error) {
 	return string(raw), err
 }
 
-// withoutAdditions removes what Litmus adds to a manifest, and empty values.
+// fixProbeReferences writes the probes of a fault like Litmus needs them: it silently runs
+// the fault without probes unless the text starts exactly like this. The function jsonencode
+// of Terraform, for example, sorts the keys, so the mode comes first.
+func fixProbeReferences(template map[string]any) error {
+	engine, err := engineOf(template)
+	if engine == nil || err != nil {
+		return err
+	}
+	annotations := at[map[string]any](engine, "metadata", "annotations")
+	text, _ := annotations["probeRef"].(string)
+	var references []probeReference
+	if err := json.Unmarshal([]byte(text), &references); err != nil {
+		return err
+	}
+	if len(references) == 0 || strings.HasPrefix(text, `[{"name"`) {
+		return nil
+	}
+	raw, err := json.Marshal(references)
+	if err != nil {
+		return err
+	}
+	annotations["probeRef"] = string(raw)
+	data, err := yaml.Marshal(engine)
+	if err != nil {
+		return err
+	}
+	artifact, _ := at[[]any](template, "inputs", "artifacts")[0].(map[string]any)
+	at[map[string]any](artifact, "raw")["data"] = string(data)
+	return nil
+}
+
+// withoutAdditions removes what Litmus adds to a manifest.
 func (m experimentManifest) withoutAdditions() {
+	delete(m, "status")
 	for _, labels := range []map[string]any{
 		at[map[string]any](m, "metadata", "labels"), at[map[string]any](m, "spec", "workflowMetadata", "labels"),
 	} {
@@ -233,7 +278,36 @@ func (m experimentManifest) withoutAdditions() {
 			}
 		}
 	}
-	withoutEmpty(map[string]any(m))
+	removeUnset(map[string]any(m))
+}
+
+// removeUnset removes the fields that Litmus writes even if they are not set. Any other
+// empty value can mean something, such as "suspend: {}" or a false setting.
+func removeUnset(value any) {
+	switch v := value.(type) {
+	case map[string]any:
+		for key, item := range v {
+			removeUnset(item)
+			object, isObject := item.(map[string]any)
+			switch key {
+			case "metadata", "labels", "workflowMetadata", "inputs", "outputs", "arguments", "resources", "status":
+				if isObject && len(object) == 0 {
+					delete(v, key)
+				}
+			case "name":
+				if item == "" {
+					delete(v, key)
+				}
+			}
+			if item == nil {
+				delete(v, key)
+			}
+		}
+	case []any:
+		for _, item := range v {
+			removeUnset(item)
+		}
+	}
 }
 
 // readManifest returns the manifest of an experiment in Litmus without what Litmus added,
@@ -262,6 +336,58 @@ func isSameManifest(a, b string, fromLitmus bool) bool {
 		y.withoutAdditions()
 	}
 	return reflect.DeepEqual(x, y)
+}
+
+// ignoredFields returns the fields of a manifest that are not in what Litmus saved.
+func ignoredFields(manifest, saved string) []string {
+	x, errX := parseManifest(manifest)
+	y, errY := parseManifest(saved)
+	if errX != nil || errY != nil {
+		return nil
+	}
+	fields := missingFields(map[string]any(x), map[string]any(y), "")
+	slices.Sort(fields)
+	return fields
+}
+
+func missingFields(wanted, got any, at string) (missing []string) {
+	switch w := wanted.(type) {
+	case map[string]any:
+		g, _ := got.(map[string]any)
+		for key, item := range w {
+			where := strings.TrimPrefix(at+"."+key, ".")
+			if other, ok := g[key]; ok {
+				missing = append(missing, missingFields(item, other, where)...)
+			} else if withoutEmpty(copyOf(item)) != nil { // Litmus leaves out empty ones
+				missing = append(missing, where)
+			}
+		}
+	case []any:
+		g, _ := got.([]any)
+		for i := range min(len(w), len(g)) {
+			missing = append(missing, missingFields(w[i], g[i], fmt.Sprintf("%s[%d]", at, i))...)
+		}
+	}
+	return missing
+}
+
+// copyOf copies an object, because withoutEmpty changes it.
+func copyOf(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		result := map[string]any{}
+		for key, item := range v {
+			result[key] = copyOf(item)
+		}
+		return result
+	case []any:
+		result := make([]any, len(v))
+		for i, item := range v {
+			result[i] = copyOf(item)
+		}
+		return result
+	}
+	return value
 }
 
 type manifestValidator struct{}

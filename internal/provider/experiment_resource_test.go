@@ -181,6 +181,27 @@ data "litmus-chaos_experiments" "test" {
 					resource.TestCheckResourceAttr("data.litmus-chaos_experiments.test", "experiments.#", "1"),
 					resource.TestCheckResourceAttrPair("data.litmus-chaos_experiments.test", "experiments.0.id", experimentAddress, "id")),
 			},
+			{ // jsonencode sorts the keys, and Litmus ignores the probes if the name is not the first.
+				Config: infrastructure + experimentConfig(strings.Replace(workflowYAML("sorted", project, "", "web"),
+					`{"name":"web","mode":"SOT"}`, `{"mode":"SOT","name":"web"}`, 1), ""),
+				Check: func(*terraform.State) error {
+					if _, err := client.RunExperiment(t.Context(), projectID, id); err != nil {
+						return err
+					}
+					var got string
+					for start := time.Now(); time.Since(start) < 30*time.Second; time.Sleep(500 * time.Millisecond) {
+						got = kubectl(t, "", "-n", project, "get", "workflows", "-o", "jsonpath={.items[*].spec.templates[0].inputs.artifacts[0].raw.data}")
+						if strings.Contains(got, "httpProbe/inputs") {
+							return nil
+						}
+					}
+					return fmt.Errorf("the run has no probe: %s", got)
+				},
+			},
+			{
+				Config:      infrastructure + experimentConfig(workflowYAML("renamed", "default", "", "web"), ""),
+				ExpectError: regexp.MustCompile(`only\s+runs\s+experiments\s+in\s+its\s+own`),
+			},
 			{Config: config("renamed", "", "schedule_enabled = true"), ExpectError: regexp.MustCompile("No schedule to enable")},
 			{
 				Config:      infrastructure + experimentConfig(workflowYAML("renamed", project, "", "missing"), ""),
@@ -200,6 +221,31 @@ data "litmus-chaos_experiments" "test" {
 				Config:           config("nightly", "0 0 2 1 *", "schedule_enabled = true"),
 				ConfigPlanChecks: action(plancheck.ResourceActionUpdate),
 				Check:            inCluster("nightly", "0 0 2 1 * suspend= "),
+			},
+			{
+				Config: infrastructure + strings.Split(experimentConfig("", ""), `resource "litmus-chaos_experiment"`)[0] + `
+removed {
+  from = litmus-chaos_experiment.test
+  lifecycle {
+    destroy = false
+  }
+}
+`,
+				Check: inCluster("nightly", "0 0 2 1 * suspend= "),
+			},
+			{
+				Config: config("nightly", "0 0 2 1 *", "schedule_enabled = true") + `
+data "litmus-chaos_experiment" "test" {
+  project_id = litmus-chaos_project.test.id
+  name       = "nightly"
+}
+import {
+  to = litmus-chaos_experiment.test
+  id = "${litmus-chaos_project.test.id}/${data.litmus-chaos_experiment.test.id}"
+}
+`,
+				ConfigPlanChecks: action(plancheck.ResourceActionNoop),
+				Check:            resource.ComposeAggregateTestCheckFunc(remember, attribute("schedule_enabled", "true")),
 			},
 			{ // Someone pauses it in Litmus.
 				PreConfig: func() {
@@ -231,6 +277,26 @@ data "litmus-chaos_experiments" "test" {
 				Config:           config("nightly", "0 0 2 1 *", ""),
 				ConfigPlanChecks: action(plancheck.ResourceActionUpdate),
 				Check:            inCluster("nightly", "0 0 2 1 * suspend=true"),
+			},
+			{
+				Config: config("nightly", "0 0 2 1 *", "schedule_enabled = true"),
+				Check:  inCluster("nightly", "0 0 2 1 * suspend= "),
+			},
+			{ // Someone renames it in Litmus, which forgets the schedule in the cluster.
+				PreConfig: func() {
+					experiment, err := client.GetExperiment(t.Context(), projectID, id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := client.UpdateExperiment(t.Context(), projectID, id, litmus.ExperimentSpec{
+						InfrastructureID: experiment.Infrastructure.ID, Manifest: strings.Replace(experiment.Manifest, `"nightly"`, `"other"`, 1),
+					}); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config:           config("nightly", "0 0 2 1 *", ""),
+				ConfigPlanChecks: action(plancheck.ResourceActionReplace),
+				Check:            resource.ComposeAggregateTestCheckFunc(remember, inCluster("nightly", "0 0 2 1 * suspend=true")),
 			},
 			{
 				Config: config("nightly", "0 0 2 1 *", "schedule_enabled = true"),
@@ -291,63 +357,88 @@ func scheduledExperiment(enabled bool) experimentResourceModel {
 	}
 }
 
-// If the schedule cannot be started, the state has to say so, and know the experiment.
+var (
+	agentAnswers = answer{body: `{"getKubeNamespace":{"kubeNamespace":[{"name":"litmus"},{"name":"default"},{"name":"kube-system"}]}}`}
+	agentSilent  = answer{body: `{"getKubeNamespace":{"kubeNamespace":[]},"other":"` + strings.Repeat(" ", 100) + `"}`}
+)
+
+func shortAgentTimeout(t *testing.T) {
+	timeout, interval := agentTimeout, agentInterval
+	t.Cleanup(func() { agentTimeout, agentInterval = timeout, interval })
+	agentTimeout, agentInterval = 5*time.Millisecond, time.Millisecond
+}
+
+// If the agent may not know the schedule, the next plan has to send it again.
 func TestExperimentScheduleFailures(t *testing.T) {
-	started, failed := answer{body: `{"data":{"updateCronExperimentState":true}}`}, answer{status: http.StatusBadGateway}
+	updated, failed := answer{body: `{"data":{"updateCronExperimentState":true}}`}, answer{status: http.StatusBadGateway}
 	run := answer{body: `{"data":{"runChaosExperiment":{"notifyID":""}}}`}
-	details := experimentAnswer(t, saved(t, workflowYAML("a", "b", "0 0 * * *", "web"), true))
+	details := experimentAnswer(t, saved(t, workflowYAML("a", "b", "0 0 * * *", "web"), false))
 	for name, test := range map[string]struct {
-		get, enable, run answer
-		want             bool
+		enabled                 bool
+		get, update, run, agent answer
+		want                    bool
 	}{
-		"started":     {details, started, run, true},
-		"not read":    {failed, started, run, false},
-		"not enabled": {details, failed, run, false},
-		"not run":     {details, started, failed, false},
+		"started":         {true, details, updated, run, agentAnswers, true},
+		"paused":          {false, details, updated, answer{}, agentAnswers, true},
+		"not read":        {true, failed, updated, run, agentAnswers, false},
+		"not created":     {true, details, updated, failed, agentAnswers, false},
+		"not enabled":     {true, details, failed, run, agentAnswers, false},
+		"not paused":      {false, details, failed, answer{}, agentAnswers, false},
+		"agent away":      {true, details, updated, run, agentSilent, false},
+		"not paused away": {false, details, updated, answer{}, agentSilent, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := &experimentResource{client: fakeLitmus(t, map[string]answer{
-				"getExperiment": test.get, "updateCronExperimentState": test.enable, "runChaosExperiment": test.run,
+				"getExperiment": test.get, "updateCronExperimentState": test.update, "runChaosExperiment": test.run, "agent": test.agent,
 			})}
 			var state experimentResourceModel
 			var diags diag.Diagnostics
-			r.finish(t.Context(), scheduledExperiment(true), fakePrivate{}, func(m experimentResourceModel) diag.Diagnostics {
+			private := fakePrivate{}
+			r.finish(t.Context(), scheduledExperiment(test.enabled), false, private, func(m experimentResourceModel) diag.Diagnostics {
 				state = m
 				return nil
 			}, &diags)
-			if state.ID.ValueString() != "id" || state.ScheduleEnabled.ValueBool() != test.want || diags.HasError() == test.want {
-				t.Errorf("state = %+v, diagnostics = %v", state, diags)
+			want, unconfirmed := types.BoolValue(test.enabled), "false"
+			if !test.want {
+				want, unconfirmed = types.BoolNull(), "true"
+			}
+			if state.ID.ValueString() != "id" || !state.ScheduleEnabled.Equal(want) || private[scheduleUnconfirmed] != unconfirmed || diags.HasError() == test.want {
+				t.Errorf("state = %+v, private = %v, diagnostics = %v", state, private, diags)
 			}
 		})
 	}
 }
 
 func TestWaitForAgent(t *testing.T) {
-	timeout, interval := agentTimeout, agentInterval
-	t.Cleanup(func() { agentTimeout, agentInterval = timeout, interval })
-	agentTimeout, agentInterval = 5*time.Millisecond, time.Millisecond
+	shortAgentTimeout(t)
 	infrastructures := func(items string) answer {
 		return answer{body: `{"data":{"listInfras":{"totalNoOfInfras":1,"infras":[` + items + `]}}}`}
 	}
+	active := infrastructures(`{"infraID":"infra","name":"k3s","isActive":true}`)
 	for name, test := range map[string]struct {
-		list    answer
-		wantErr string
+		list, agent answer
+		confirm     bool
+		wantErr     string
 	}{
-		"connected":     {infrastructures(`{"infraID":"infra","isActive":true}`), ""},
-		"not connected": {infrastructures(`{"infraID":"infra","name":"k3s"}`), `"k3s" did not connect`},
-		"missing":       {infrastructures(``), "not found"},
-		"not read":      {answer{status: http.StatusBadGateway}, "502"},
+		"connected":        {active, agentAnswers, true, ""},
+		"not asked":        {active, agentSilent, false, ""},
+		"only in Litmus":   {active, agentSilent, true, `"k3s" did not connect`},
+		"not connected":    {infrastructures(`{"infraID":"infra","name":"k3s"}`), agentAnswers, true, `"k3s" did not connect`},
+		"missing":          {infrastructures(``), agentAnswers, true, "not found"},
+		"Litmus is broken": {answer{status: http.StatusBadGateway}, agentAnswers, true, "502"},
 	} {
-		r := &experimentResource{client: fakeLitmus(t, map[string]answer{"listInfras": test.list})}
-		err := r.waitForAgent(t.Context(), "project", "infra")
+		r := &experimentResource{client: fakeLitmus(t, map[string]answer{"listInfras": test.list, "agent": test.agent})}
+		_, err := r.waitForAgent(t.Context(), "project", "infra", test.confirm)
 		if test.wantErr == "" && err != nil || test.wantErr != "" && (err == nil || !strings.Contains(err.Error(), test.wantErr)) {
 			t.Errorf("%s: got %v", name, err)
 		}
 	}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
+
+	agentTimeout, agentInterval = time.Hour, time.Hour
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
 	r := &experimentResource{client: fakeLitmus(t, map[string]answer{"listInfras": infrastructures(`{"infraID":"infra"}`)})}
-	if err := r.waitForAgent(ctx, "project", "infra"); !errors.Is(err, context.Canceled) {
+	if _, err := r.waitForAgent(ctx, "project", "infra", true); err != context.DeadlineExceeded { //nolint:errorlint // not from the request
 		t.Errorf("canceled: got %v", err)
 	}
 }
@@ -374,35 +465,53 @@ func TestExperimentNeedsNew(t *testing.T) {
 	}
 }
 
-func TestExperimentFindAndDelete(t *testing.T) {
+func TestExperimentDelete(t *testing.T) {
+	shortAgentTimeout(t)
 	fails := func(message string) answer { return answer{body: `{"errors":[{"message":"` + message + `"}]}`} }
+	infrastructures := func(items string) answer {
+		return answer{body: `{"data":{"listInfras":{"totalNoOfInfras":1,"infras":[` + items + `]}}}`}
+	}
+	cron := workflowYAML("a", "b", "0 0 * * *", "web")
+	running, paused := experimentAnswer(t, saved(t, cron, false)), experimentAnswer(t, saved(t, cron, true))
 	exists := answer{body: `{"role":"Owner"}`}
 	gone := answer{http.StatusBadRequest, `{"error":"project does not exist"}`}
-	active := answer{body: `{"data":{"listInfras":{"totalNoOfInfras":1,"infras":[{"infraID":"infra","isActive":true}]}}}`}
-	inactive := answer{body: `{"data":{"listInfras":{"totalNoOfInfras":1,"infras":[{"infraID":"infra"}]}}}`}
-	deleted := answer{body: `{"data":{"deleteChaosExperiment":true}}`}
+	active, away := infrastructures(`{"infraID":"infra","isActive":true}`), infrastructures(`{"infraID":"infra"}`)
+	deleted, updated := answer{body: `{"data":{"deleteChaosExperiment":true}}`}, answer{body: `{"data":{"updateCronExperimentState":true}}`}
+	broken := answer{status: http.StatusBadGateway}
+	enabled, disabled := types.BoolValue(true), types.BoolValue(false)
+	const mustNotDelete = "must not be deleted"
 	for name, test := range map[string]struct {
-		get, role, remove, list answer
-		enabled                 bool
-		wantErr, wantWarning    bool
+		state                                  types.Bool
+		get, role, list, agent, update, remove answer
+		wantErr, wantWarning                   string
 	}{
-		"deleted":         {remove: deleted, list: active, enabled: true},
-		"agent away":      {remove: deleted, list: inactive, enabled: true, wantWarning: true},
-		"paused":          {remove: deleted},
-		"already gone":    {get: fails("no matching experiments"), role: exists, remove: fails("chaos experiment already deleted")},
-		"project gone":    {get: fails("permission_denied"), role: gone, remove: fails("permission_denied")},
-		"something else":  {get: fails("mongo: no documents in result"), role: exists, remove: fails("mongo: no documents in result"), wantErr: true},
-		"no answer":       {get: answer{status: http.StatusBadGateway}, role: exists, remove: answer{status: http.StatusBadGateway}, wantErr: true},
-		"still in Litmus": {get: experimentAnswer(t, "{}"), role: exists, remove: fails("failed"), wantErr: true},
+		"running":           {enabled, running, exists, active, agentAnswers, updated, deleted, "", ""},
+		"agent away":        {enabled, running, exists, away, agentSilent, updated, fails(mustNotDelete), "did not connect", ""},
+		"only in Litmus":    {enabled, running, exists, active, agentSilent, updated, fails(mustNotDelete), "did not connect", ""},
+		"not paused":        {enabled, running, exists, active, agentAnswers, broken, fails(mustNotDelete), "502", ""},
+		"started by others": {disabled, running, exists, away, agentSilent, updated, fails(mustNotDelete), "did not connect", ""},
+		"unconfirmed":       {types.BoolNull(), paused, exists, away, agentSilent, updated, fails(mustNotDelete), "did not connect", ""},
+		"paused":            {disabled, paused, exists, broken, agentSilent, broken, deleted, "", ""},
+		"no infrastructure": {enabled, running, exists, infrastructures(""), agentSilent, updated, deleted, "", "may still be running"},
+		"already gone":      {enabled, fails("no matching experiments"), exists, active, agentAnswers, updated, fails("already deleted"), "", ""},
+		"project gone":      {enabled, fails("permission_denied"), gone, active, agentAnswers, updated, fails("permission_denied"), "", ""},
+		"something else":    {enabled, fails("mongo: no documents in result"), exists, active, agentAnswers, updated, fails(mustNotDelete), "no documents", ""},
+		"no answer":         {enabled, broken, exists, active, agentAnswers, updated, fails(mustNotDelete), "502", ""},
+		"not deleted":       {disabled, paused, exists, active, agentAnswers, updated, fails("some problem"), "some problem", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := &experimentResource{client: fakeLitmus(t, map[string]answer{
-				"getExperiment": test.get, "/auth/get_project_role/project": test.role, "deleteChaosExperiment": test.remove, "listInfras": test.list,
+				"getExperiment": test.get, "/auth/get_project_role/project": test.role, "listInfras": test.list, "agent": test.agent,
+				"updateCronExperimentState": test.update, "deleteChaosExperiment": test.remove,
 			})}
+			state := scheduledExperiment(true)
+			state.ScheduleEnabled = test.state
 			var resp fwresource.DeleteResponse
-			r.Delete(t.Context(), fwresource.DeleteRequest{State: stateOf(t, r, scheduledExperiment(test.enabled))}, &resp)
-			if resp.Diagnostics.HasError() != test.wantErr || (resp.Diagnostics.WarningsCount() > 0) != test.wantWarning {
-				t.Errorf("diagnostics = %v", resp.Diagnostics)
+			r.Delete(t.Context(), fwresource.DeleteRequest{State: stateOf(t, r, state)}, &resp)
+			got := fmt.Sprint(resp.Diagnostics)
+			if resp.Diagnostics.HasError() != (test.wantErr != "") || (resp.Diagnostics.WarningsCount() > 0) != (test.wantWarning != "") ||
+				!strings.Contains(got, test.wantErr) || !strings.Contains(got, test.wantWarning) || strings.Contains(got, mustNotDelete) {
+				t.Errorf("diagnostics = %v", got)
 			}
 		})
 	}

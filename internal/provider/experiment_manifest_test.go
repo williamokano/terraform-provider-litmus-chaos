@@ -39,6 +39,8 @@ func TestCheckManifest(t *testing.T) {
 		"unknown mode":        {good, `"SOT"`, `"Start"`, "OnChaos"},
 		"unnamed probe":       {good, `"name":"web"`, `"name":""`, "needs a name"},
 		"weight not a number": {good, "- name: fault\n      inputs", "- name: fault\n      metadata: {labels: {weight: high}}\n      inputs", "has to be a number"},
+		"weight not quoted":   {good, "- name: fault\n      inputs", "- name: fault\n      metadata: {labels: {weight: 10}}\n      inputs", "needs quotes"},
+		"empty probe list":    {good, "spec: {}", "spec: {probe: []}", ""},
 		"labels only":         {good, "- name: fault\n      inputs", "- name: fault\n      metadata: {labels: {a: b}}\n      inputs", "labels without weight"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -76,7 +78,7 @@ func saved(t *testing.T, text string, suspend bool) string {
 	}
 	at[map[string]any](manifest, "metadata")["labels"] = labels()
 	at[map[string]any](manifest, "metadata")["creationTimestamp"] = nil
-	manifest["status"] = map[string]any{}
+	manifest["status"] = map[string]any{"active": nil, "succeeded": 0, "failed": 0, "phase": ""}
 	if manifest.isScheduled() {
 		at[map[string]any](manifest, "spec")["workflowMetadata"] = map[string]any{"labels": labels()}
 		if suspend {
@@ -103,12 +105,15 @@ func TestIsSameManifest(t *testing.T) {
 			a, b             string
 			fromLitmus, want bool
 		}{
-			"format":                 {original, commented, false, true},
-			"probe":                  {original, other, false, false},
-			"additions":              {saved(t, original, true), original, true, true},
-			"additions, from user":   {saved(t, original, true), original, false, false},
-			"probe, from Litmus":     {saved(t, original, true), other, true, false},
-			"not valid":              {original, "a: b: c", false, false},
+			"format":               {original, commented, false, true},
+			"probe":                {original, other, false, false},
+			"additions":            {saved(t, original, true), original, true, true},
+			"additions, from user": {saved(t, original, true), original, false, false},
+			"probe, from Litmus":   {saved(t, original, true), other, true, false},
+			"not valid":            {original, "a: b: c", false, false},
+			"a false value, from Litmus": {
+				saved(t, original, true), strings.Replace(original, "  templates:", "  automountServiceAccountToken: false\n  templates:", 1), true, false,
+			},
 			"a false value, by user": {original, strings.Replace(original, "spec: {}", "spec: {a: false}", 1), false, false},
 		} {
 			if got := isSameManifest(test.a, test.b, test.fromLitmus); got != test.want {
@@ -150,5 +155,67 @@ func TestManifestRequest(t *testing.T) {
 		if err != nil || strings.Contains(request, `"suspend":true`) != want {
 			t.Errorf("schedule %q: %s, %v", schedule, request, err)
 		}
+	}
+}
+
+// What the user wrote has to survive, because updates after an import send it back.
+func TestReadManifestKeepsEmptyValues(t *testing.T) {
+	manifest := workflowYAML("a", "b", "", "web") + "  hostNetwork: false\n  priority: 0\n"
+	manifest = strings.Replace(manifest, "  templates:", "  templates:\n    - name: pause\n      suspend: {}", 1)
+	got, _, err := readManifest(saved(t, manifest, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"suspend": {}`, `"hostNetwork": false`, `"priority": 0`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("%s is not in %s", want, got)
+		}
+	}
+	if strings.Contains(got, "status") || strings.Contains(got, "outputs") || strings.Contains(got, "null") {
+		t.Errorf("manifest = %s", got)
+	}
+}
+
+// Litmus ignores probes that are not written exactly like this.
+func TestProbeReferences(t *testing.T) {
+	const good = `[{"name":"web","mode":"SOT"}]`
+	for _, text := range []string{good, `[{"mode":"SOT","name":"web"}]`, `[ { "name": "web", "mode": "SOT" } ]`} {
+		for _, schedule := range []string{"", "0 0 * * *"} {
+			manifest, err := parseManifest(strings.Replace(workflowYAML("a", "b", schedule, "web"), good, text, 1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			request, err := manifest.request()
+			if err != nil {
+				t.Fatal(err)
+			}
+			sent, err := parseManifest(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			engine, err := engineOf(sent.templates()[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := at[string](engine, "metadata", "annotations", "probeRef"); got != good {
+				t.Errorf("%s: probeRef = %s", text, got)
+			}
+			if got := at[string](engine, "metadata", "namespace"); got != "{{workflow.parameters.namespace}}" {
+				t.Errorf("%s: namespace = %s", text, got)
+			}
+		}
+	}
+}
+
+func TestIgnoredFields(t *testing.T) {
+	original := workflowYAML("a", "b", "0 0 * * *", "web")
+	typos := strings.Replace(original, "  schedule:", "  concurrencyPolcy: Forbid\n  startingDeadlineSeconds: 0\n  schedule:", 1)
+	typos = strings.Replace(typos, "- name: fault\n", "- name: fault\n        imagePullPolicy: Always\n", 1)
+	if got := ignoredFields(original, saved(t, original, true)); len(got) > 0 {
+		t.Errorf("got %v", got)
+	}
+	want := []string{"spec.concurrencyPolcy", "spec.workflowSpec.templates[0].imagePullPolicy"}
+	if got := ignoredFields(typos, saved(t, original, true)); !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }

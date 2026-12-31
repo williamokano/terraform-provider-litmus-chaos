@@ -1,9 +1,12 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -70,7 +73,7 @@ func (r *experimentResource) Schema(_ context.Context, _ resource.SchemaRequest,
 	resp.Schema = schema.Schema{
 		Description: "Manages a chaos experiment. Terraform saves it, but never runs it: run it from Litmus, or give it a schedule and enable it. " +
 			"Litmus only saves experiments while the agent of the infrastructure is connected, so creating and changing them waits up to " +
-			"5 minutes for it. After deleting an experiment with a schedule, Litmus leaves its `CronWorkflow` in the cluster, paused.",
+			"5 minutes for it. After deleting an experiment with a schedule, Litmus leaves its `CronWorkflow` in the cluster, paused. Deleting one whose schedule is enabled needs the agent too, to pause it.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Description: "ID of the experiment.", Computed: true,
@@ -134,6 +137,9 @@ func (r *experimentResource) ModifyPlan(ctx context.Context, req resource.Modify
 	}
 	if plan.Manifest.IsUnknown() {
 		plan.Name, plan.Schedule = types.StringUnknown(), types.StringUnknown()
+		if state != nil && !state.Schedule.IsNull() && !plan.InfrastructureID.Equal(state.InfrastructureID) {
+			resp.RequiresReplace = append(resp.RequiresReplace, path.Root("infrastructure_id"))
+		}
 		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 		return
 	}
@@ -183,6 +189,9 @@ func needsNew(state, plan experimentResourceModel) path.Paths {
 const (
 	savedManifest      = "manifest"
 	manifestFromLitmus = "manifest_from_litmus" // whether the one in the state is from Litmus
+	// Litmus saves whether the schedule is enabled before it tells the agent. This is true
+	// from then until the agent has certainly received it.
+	scheduleUnconfirmed = "schedule_unconfirmed"
 )
 
 type privateState interface {
@@ -207,7 +216,7 @@ func (r *experimentResource) Create(ctx context.Context, req resource.CreateRequ
 		return
 	}
 	plan.ID = types.StringValue(id)
-	r.finish(ctx, plan, resp.Private, func(m experimentResourceModel) diag.Diagnostics { return resp.State.Set(ctx, &m) }, &resp.Diagnostics)
+	r.finish(ctx, plan, false, resp.Private, func(m experimentResourceModel) diag.Diagnostics { return resp.State.Set(ctx, &m) }, &resp.Diagnostics)
 }
 
 func (r *experimentResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -239,6 +248,11 @@ func (r *experimentResource) Read(ctx context.Context, req resource.ReadRequest,
 		resp.Diagnostics.Append(remember(ctx, resp.Private, manifest, true)...)
 	}
 	state.ScheduleEnabled = types.BoolValue(enabled)
+	pending, diags := req.Private.GetKey(ctx, scheduleUnconfirmed)
+	resp.Diagnostics.Append(diags...)
+	if string(pending) == "true" {
+		state.ScheduleEnabled = types.BoolNull() // so that the next plan sends it again
+	}
 	state.InfrastructureID = types.StringValue(experiment.Infrastructure.ID)
 	state.Name = types.StringValue(experiment.Name)
 	state.Schedule = textOrNull(experiment.Schedule)
@@ -271,7 +285,10 @@ func (r *experimentResource) Update(ctx context.Context, req resource.UpdateRequ
 		resp.Diagnostics.AddError("Error updating Litmus Chaos Experiment", "Could not update the experiment: "+err.Error())
 		return
 	}
-	r.finish(ctx, plan, resp.Private, func(m experimentResourceModel) diag.Diagnostics { return resp.State.Set(ctx, &m) }, &resp.Diagnostics)
+	fromLitmus, diags := req.Private.GetKey(ctx, manifestFromLitmus)
+	resp.Diagnostics.Append(diags...)
+	kept := string(fromLitmus) == "true" && plan.Manifest.Equal(state.Manifest)
+	r.finish(ctx, plan, kept, resp.Private, func(m experimentResourceModel) diag.Diagnostics { return resp.State.Set(ctx, &m) }, &resp.Diagnostics)
 }
 
 func (r *experimentResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -281,14 +298,12 @@ func (r *experimentResource) Delete(ctx context.Context, req resource.DeleteRequ
 		return
 	}
 
-	// Litmus pauses the schedule, but only if the agent is connected.
-	if state.ScheduleEnabled.ValueBool() {
-		infrastructure, err := r.client.GetInfrastructure(ctx, state.ProjectID.ValueString(), state.InfrastructureID.ValueString())
-		if err != nil || !infrastructure.IsActive {
-			resp.Diagnostics.AddWarning("The schedule may still be running",
-				"The agent is not connected, so Litmus cannot pause the CronWorkflow \""+state.Name.ValueString()+"\". If it is still in the cluster, "+
-					"delete it there, or it will keep running the experiment.")
-		}
+	if err := r.pauseForever(ctx, state, &resp.Diagnostics); err != nil {
+		resp.Diagnostics.AddError("Error deleting Litmus Chaos Experiment",
+			"The experiment was not deleted, because its schedule may keep running it in the cluster: "+err.Error()+
+				"\n\nTry again when the agent is connected. If the cluster does not exist anymore, or after deleting the CronWorkflow \""+
+				state.Name.ValueString()+"\" from it, delete the experiment in Litmus and run Terraform again.")
+		return
 	}
 	if err := r.client.DeleteExperiment(ctx, state.ProjectID.ValueString(), state.ID.ValueString()); err != nil {
 		if experiment, findErr := r.find(ctx, state); findErr == nil && experiment == nil {
@@ -296,6 +311,32 @@ func (r *experimentResource) Delete(ctx context.Context, req resource.DeleteRequ
 		}
 		resp.Diagnostics.AddError("Error deleting Litmus Chaos Experiment", "Could not delete the experiment: "+err.Error())
 	}
+}
+
+// pauseForever makes sure that the schedule of an experiment does not run anymore, because
+// nothing can pause it after deleting the experiment.
+func (r *experimentResource) pauseForever(ctx context.Context, state experimentResourceModel, diags *diag.Diagnostics) error {
+	experiment, err := r.find(ctx, state)
+	if err != nil || experiment == nil || experiment.Schedule == "" {
+		return err
+	}
+	_, enabled, err := readManifest(experiment.Manifest)
+	if err != nil {
+		return err
+	}
+	if !enabled && !state.ScheduleEnabled.IsNull() {
+		return nil
+	}
+	projectID, infrastructureID := state.ProjectID.ValueString(), experiment.Infrastructure.ID
+	if _, err := r.client.GetInfrastructure(ctx, projectID, infrastructureID); errors.Is(err, litmus.ErrNotFound) {
+		diags.AddWarning("The schedule may still be running", "The infrastructure of the experiment was deleted, so Litmus cannot pause the CronWorkflow \""+
+			experiment.Name+"\". If it is still in the cluster, delete it there, or it will keep running the experiment.")
+		return nil
+	}
+	if _, err := r.waitForAgent(ctx, projectID, infrastructureID, true); err != nil {
+		return err
+	}
+	return r.setSchedule(ctx, state, false)
 }
 
 // ImportState takes the IDs of the project and the experiment, separated by a slash.
@@ -342,8 +383,14 @@ func (r *experimentResource) prepare(ctx context.Context, plan *experimentResour
 		diags.AddAttributeError(path.Root("manifest"), "Error saving Litmus Chaos Experiment", err.Error())
 		return spec, false
 	}
-	if err := r.waitForAgent(ctx, plan.ProjectID.ValueString(), plan.InfrastructureID.ValueString()); err != nil {
+	infrastructure, err := r.waitForAgent(ctx, plan.ProjectID.ValueString(), plan.InfrastructureID.ValueString(), manifest.isScheduled())
+	if err != nil {
 		diags.AddAttributeError(path.Root("infrastructure_id"), "Error saving Litmus Chaos Experiment", err.Error())
+		return spec, false
+	}
+	if want, got := cmp.Or(infrastructure.Namespace, "litmus"), manifest.namespace(); got != want {
+		diags.AddAttributeError(path.Root("manifest"), "Error saving Litmus Chaos Experiment",
+			fmt.Sprintf("The namespace of the manifest is %q, and the agent only runs experiments in its own, %q.", got, want))
 		return spec, false
 	}
 
@@ -377,38 +424,77 @@ func (r *experimentResource) checkProbes(ctx context.Context, projectID string, 
 	return nil
 }
 
-func (r *experimentResource) waitForAgent(ctx context.Context, projectID, id string) error {
+// waitForAgent returns the infrastructure when its agent is connected. Litmus may believe
+// that it is for a while after losing it. With confirm, the agent has to answer.
+func (r *experimentResource) waitForAgent(ctx context.Context, projectID, id string, confirm bool) (*litmus.Infrastructure, error) {
 	for start := time.Now(); ; {
 		infrastructure, err := r.client.GetInfrastructure(ctx, projectID, id)
 		if err != nil {
-			return fmt.Errorf("could not check the infrastructure: %w", err)
+			return nil, fmt.Errorf("could not check the infrastructure: %w", err)
 		}
-		if infrastructure.IsActive {
-			return nil
+		connected := infrastructure.IsActive
+		if connected && confirm {
+			if err := r.askAgent(ctx, id); errors.Is(err, litmus.ErrNotConnected) {
+				connected = false
+			} else if err != nil {
+				return nil, err
+			}
+		}
+		if connected {
+			return infrastructure, nil
 		}
 		if time.Since(start) >= agentTimeout {
-			return fmt.Errorf("the agent of the infrastructure %q did not connect in %s, and Litmus only saves experiments while it is connected. "+
+			return nil, fmt.Errorf("the agent of the infrastructure %q did not connect in %s, and Litmus needs it for this. "+
 				"Apply the manifest of the infrastructure to the cluster, and look at the logs of the deployment subscriber", infrastructure.Name, agentTimeout)
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil, ctx.Err()
 		case <-time.After(agentInterval):
 		}
 	}
 }
 
-// finish saves the state of an experiment that Litmus has just saved, and starts its
-// schedule. The state is saved before, in case that fails.
-func (r *experimentResource) finish(
-	ctx context.Context, plan experimentResourceModel, private privateState, save func(experimentResourceModel) diag.Diagnostics, diags *diag.Diagnostics,
-) {
-	paused := plan
-	paused.ScheduleEnabled = types.BoolValue(false)
-	diags.Append(save(paused)...)
+// askAgent fails unless the agent answers. It answers in order, so by then it has done
+// everything that Litmus sent before.
+func (r *experimentResource) askAgent(ctx context.Context, infrastructureID string) error {
+	if _, err := r.client.ListNamespaces(ctx, infrastructureID); err != nil {
+		return fmt.Errorf("could not confirm that the agent is connected: %w", err)
+	}
+	return nil
+}
 
-	projectID, id := plan.ProjectID.ValueString(), plan.ID.ValueString()
-	experiment, err := r.client.GetExperiment(ctx, projectID, id)
+// setSchedule starts or pauses the schedule in the cluster.
+func (r *experimentResource) setSchedule(ctx context.Context, m experimentResourceModel, enabled bool) error {
+	projectID, id := m.ProjectID.ValueString(), m.ID.ValueString()
+	// This only creates a schedule that is not in the cluster, still paused.
+	if enabled {
+		if _, err := r.client.RunExperiment(ctx, projectID, id); err != nil {
+			return err
+		}
+	}
+	// This only changes one that is. When pausing, it can be one that was left behind.
+	if err := r.client.SetExperimentScheduleEnabled(ctx, projectID, id, enabled); err != nil {
+		return err
+	}
+	return r.askAgent(ctx, m.InfrastructureID.ValueString())
+}
+
+// finish saves the state of an experiment that Litmus has just saved, and starts or pauses
+// its schedule. The state is saved before, in case that fails.
+func (r *experimentResource) finish(
+	ctx context.Context, plan experimentResourceModel, fromLitmus bool, private privateState,
+	save func(experimentResourceModel) diag.Diagnostics, diags *diag.Diagnostics,
+) {
+	scheduled := !plan.Schedule.IsNull()
+	unconfirmed := plan
+	if scheduled {
+		unconfirmed.ScheduleEnabled = types.BoolNull()
+	}
+	diags.Append(save(unconfirmed)...)
+	diags.Append(setFlag(ctx, private, scheduleUnconfirmed, scheduled)...)
+
+	experiment, err := r.client.GetExperiment(ctx, plan.ProjectID.ValueString(), plan.ID.ValueString())
 	var manifest string
 	if err == nil {
 		manifest, _, err = readManifest(experiment.Manifest)
@@ -417,21 +503,21 @@ func (r *experimentResource) finish(
 		diags.AddError("Error reading Litmus Chaos Experiment", "The experiment was saved, but could not be read: "+err.Error())
 		return
 	}
-	diags.Append(remember(ctx, private, manifest, false)...)
+	diags.Append(remember(ctx, private, manifest, fromLitmus)...)
+	if ignored := ignoredFields(plan.Manifest.ValueString(), experiment.Manifest); len(ignored) > 0 {
+		diags.AddAttributeWarning(path.Root("manifest"), "Litmus ignored a part of the manifest",
+			"It does not know these fields, which may be misspelled or in the wrong place: "+strings.Join(ignored, ", ")+".")
+	}
 
-	if !plan.ScheduleEnabled.ValueBool() {
+	if !scheduled {
 		return
 	}
-	// The first only changes a schedule that is in the cluster, and the second only creates
-	// one that is not.
-	err = r.client.SetExperimentScheduleEnabled(ctx, projectID, id, true)
-	if err == nil {
-		_, err = r.client.RunExperiment(ctx, projectID, id)
-	}
-	if err != nil {
-		diags.AddError("Error starting Litmus Chaos Experiment", "The experiment was saved, but its schedule could not be started: "+err.Error())
+	if err := r.setSchedule(ctx, plan, plan.ScheduleEnabled.ValueBool()); err != nil {
+		diags.AddError("Error scheduling Litmus Chaos Experiment",
+			"The experiment was saved, but its schedule may not be as configured in the cluster. Run Terraform again to fix it: "+err.Error())
 		return
 	}
+	diags.Append(setFlag(ctx, private, scheduleUnconfirmed, false)...)
 	diags.Append(save(plan)...)
 }
 
@@ -442,9 +528,12 @@ func remember(ctx context.Context, private privateState, manifest string, fromLi
 		return diag.Diagnostics{diag.NewErrorDiagnostic("Error saving the manifest", err.Error())}
 	}
 	diags := private.SetKey(ctx, savedManifest, raw)
-	from, _ := json.Marshal(fromLitmus)
-	diags.Append(private.SetKey(ctx, manifestFromLitmus, from)...)
+	diags.Append(setFlag(ctx, private, manifestFromLitmus, fromLitmus)...)
 	return diags
+}
+
+func setFlag(ctx context.Context, private privateState, key string, value bool) diag.Diagnostics {
+	return private.SetKey(ctx, key, []byte(strconv.FormatBool(value)))
 }
 
 func isSavedManifest(saved []byte, manifest string) bool {
