@@ -52,7 +52,6 @@ func testAccProjectResource(t *testing.T, client *litmus.Client) {
 				Config: projectConfig(name),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(projectAddress, "name", name),
-					resource.TestCheckResourceAttrSet(projectAddress, "last_updated"),
 					resource.TestCheckResourceAttrWith(projectAddress, "id", func(value string) error {
 						id = value
 						_, err := client.GetProject(t.Context(), value)
@@ -61,10 +60,9 @@ func testAccProjectResource(t *testing.T, client *litmus.Client) {
 				),
 			},
 			{
-				ResourceName:            projectAddress,
-				ImportState:             true,
-				ImportStateVerify:       true,
-				ImportStateVerifyIgnore: []string{"last_updated"},
+				ResourceName:      projectAddress,
+				ImportState:       true,
+				ImportStateVerify: true,
 			},
 			{
 				ResourceName:  projectAddress,
@@ -141,10 +139,9 @@ func TestAccProjectDetails(t *testing.T) {
 				Check:  inLitmus,
 			},
 			{
-				ResourceName:            projectAddress,
-				ImportState:             true,
-				ImportStateVerify:       true,
-				ImportStateVerifyIgnore: []string{"last_updated"},
+				ResourceName:      projectAddress,
+				ImportState:       true,
+				ImportStateVerify: true,
 			},
 			{
 				Config: config(name+"-renamed", details),
@@ -226,11 +223,10 @@ func TestAccProjectUpgrade(t *testing.T) {
 func TestRenameProjectFromOldState(t *testing.T) {
 	stringSet := tftypes.Set{ElementType: tftypes.String}
 	old := map[string]tftypes.Value{
-		"id":           tftypes.NewValue(tftypes.String, "id"),
-		"name":         tftypes.NewValue(tftypes.String, "old"),
-		"description":  tftypes.NewValue(tftypes.String, nil),
-		"tags":         tftypes.NewValue(stringSet, nil),
-		"last_updated": tftypes.NewValue(tftypes.String, "yesterday"),
+		"id":          tftypes.NewValue(tftypes.String, "id"),
+		"name":        tftypes.NewValue(tftypes.String, "old"),
+		"description": tftypes.NewValue(tftypes.String, nil),
+		"tags":        tftypes.NewValue(stringSet, nil),
 	}
 	tests := map[string]struct {
 		name        string
@@ -269,7 +265,6 @@ func TestRenameProjectFromOldState(t *testing.T) {
 				values["description"] = tftypes.NewValue(tftypes.String, test.description)
 			}
 			config["id"] = tftypes.NewValue(tftypes.String, nil)
-			config["last_updated"] = tftypes.NewValue(tftypes.String, nil)
 
 			// The plan that Terraform would get.
 			planned, err := providerserver.NewProtocol6(New("test")())().PlanResourceChange(t.Context(), &tfprotov6.PlanResourceChangeRequest{

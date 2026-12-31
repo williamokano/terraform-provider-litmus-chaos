@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -39,7 +38,6 @@ type projectResourceModel struct {
 	Name        types.String `tfsdk:"name"`
 	Description types.String `tfsdk:"description"`
 	Tags        types.Set    `tfsdk:"tags"`
-	LastUpdated types.String `tfsdk:"last_updated"`
 }
 
 func NewProjectResource() resource.Resource {
@@ -90,10 +88,6 @@ func (r *projectResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Computed:      true,
 				Validators:    []validator.Set{setvalidator.NoNullValues(), setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 				PlanModifiers: []planmodifier.Set{setplanmodifier.UseNonNullStateForUnknown()},
-			},
-			"last_updated": schema.StringAttribute{
-				Description: "When Terraform last created, updated or imported the project.",
-				Computed:    true,
 			},
 		},
 	}
@@ -162,7 +156,6 @@ func (r *projectResource) Create(ctx context.Context, req resource.CreateRequest
 	}
 
 	resp.Diagnostics.Append(plan.set(ctx, project)...)
-	plan.LastUpdated = types.StringValue(time.Now().Format(time.RFC850))
 
 	// Set the state to populate all the data
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
@@ -233,7 +226,6 @@ func (r *projectResource) Update(ctx context.Context, req resource.UpdateRequest
 
 	// They are either equal to the ones in the state, or unknown.
 	plan.Description, plan.Tags = state.Description, state.Tags
-	plan.LastUpdated = types.StringValue(time.Now().Format(time.RFC850))
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
@@ -298,7 +290,6 @@ func (r *projectResource) ImportState(ctx context.Context, req resource.ImportSt
 	}
 
 	resp.Diagnostics.Append(plan.set(ctx, project)...)
-	plan.LastUpdated = types.StringValue(time.Now().Format(time.RFC850))
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
