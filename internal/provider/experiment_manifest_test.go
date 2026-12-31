@@ -271,8 +271,11 @@ func TestIsSameManifestFindsRealDifferences(t *testing.T) {
 	}{
 		"order of the probe in Litmus":  {saved(t, replace(good, `[{"mode":"SOT","name":"web"}]`), true), original, true},
 		"spaces of the probe in Litmus": {saved(t, replace(good, `[ {"name":"web","mode":"SOT"}]`), true), original, true},
-		"quotes":                        {replace("spec: {}", "spec: {x: yes}"), replace("spec: {}", `spec: {x: "yes"}`), false},
-		"quotes, from Litmus":           {saved(t, replace("spec: {}", "spec: {x: yes}"), true), replace("spec: {}", `spec: {x: "yes"}`), true},
+		"wrong order in both, which saving repairs": {
+			saved(t, replace(good, `[{"mode":"SOT","name":"web"}]`), true), replace(good, `[{"mode":"SOT","name":"web"}]`), true,
+		},
+		"quotes":              {replace("spec: {}", "spec: {x: yes}"), replace("spec: {}", `spec: {x: "yes"}`), false},
+		"quotes, from Litmus": {saved(t, replace("spec: {}", "spec: {x: yes}"), true), replace("spec: {}", `spec: {x: "yes"}`), true},
 	} {
 		if isSameManifest(test.state, test.config, test.fromLitmus) {
 			t.Errorf("%s: not found", name)
