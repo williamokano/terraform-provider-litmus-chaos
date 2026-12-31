@@ -68,7 +68,7 @@ func testAccUserClient(t *testing.T, admin *litmus.Client) *litmus.Client {
 	t.Helper()
 	initial := litmus.Credentials{Username: "tfacc" + acctest.RandString(8), Password: "Aa1@" + acctest.RandString(12)}
 	_, err := admin.CreateUser(t.Context(), litmus.CreateUserRequest{
-		Username: initial.Username, Password: initial.Password, Role: litmus.RoleUser,
+		Username: initial.Username, Password: initial.Password, Role: litmus.RoleUser, Name: "Test User",
 	})
 	if err != nil {
 		t.Fatal(err)

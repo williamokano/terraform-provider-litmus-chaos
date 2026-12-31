@@ -5,10 +5,7 @@ import (
 	"regexp"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-framework/datasource"
-	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	litmus "github.com/williamokano/litmus-chaos-thin-client"
@@ -51,25 +48,12 @@ func TestAccUserDataSource(t *testing.T) {
 }
 
 func TestUserWithoutEmail(t *testing.T) {
-	d := &userDataSource{client: fakeLitmus(t, map[string]answer{
+	client := fakeLitmus(t, map[string]answer{
 		"/auth/get_user_with_project/jane": {body: `{"data":{"id":"id"}}`},
 		"/auth/get_user/id":                {body: `{"userID":"id","username":"jane","role":"user"}`},
-	})}
-	var schema datasource.SchemaResponse
-	d.Schema(t.Context(), datasource.SchemaRequest{}, &schema)
-	state := tfsdk.State{
-		Schema: schema.Schema,
-		Raw:    tftypes.NewValue(schema.Schema.Type().TerraformType(t.Context()), nil),
-	}
-	if diags := state.Set(t.Context(), userDataSourceModel{Username: types.StringValue("jane")}); diags.HasError() {
-		t.Fatal(diags)
-	}
-
-	resp := datasource.ReadResponse{State: state}
-	d.Read(t.Context(), datasource.ReadRequest{Config: tfsdk.Config(state)}, &resp)
-	var got userDataSourceModel
-	resp.Diagnostics.Append(resp.State.Get(t.Context(), &got)...)
-	if resp.Diagnostics.HasError() || !got.Email.IsNull() || got.ID.ValueString() != "id" {
-		t.Errorf("user = %+v, %v", got, resp.Diagnostics)
+	})
+	got := readDataSource(t, NewUserDataSource(), client, userItem{Username: types.StringValue("jane")})
+	if !got.Email.IsNull() || got.ID.ValueString() != "id" {
+		t.Errorf("user = %+v", got)
 	}
 }
