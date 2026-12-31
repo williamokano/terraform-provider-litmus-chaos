@@ -51,6 +51,8 @@ signs:
       - "--detach-sign"
       - "${artifact}"
 release:
+  # Lets the workflow finish a release that failed half way. It never touches complete ones.
+  replace_existing_artifacts: true
   extra_files:
     - glob: 'terraform-registry-manifest.json'
       name_template: '{{ .ProjectName }}_{{ .Version }}_manifest.json'

@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -64,7 +63,10 @@ func (r *projectResource) Metadata(_ context.Context, req resource.MetadataReque
 // Schema defines the schema for the resource.
 func (r *projectResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Manages a project. Destroying it permanently deletes the project from Litmus, which needs Litmus 3.10.0 or later.",
+		Description: "Manages a project. Destroying it permanently deletes the project from Litmus, which needs Litmus 3.10.0 or later. " +
+			"Delete its environments first, because Litmus leaves them behind with their IDs still taken. " +
+			"To keep the project, use `terraform state rm` instead. " +
+			"Only owners of a project can rename or delete it.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Description: "ID of the project.",
@@ -126,14 +128,13 @@ func (r *projectResource) Read(ctx context.Context, req resource.ReadRequest, re
 
 	project, err := r.client.GetProject(ctx, state.ID.ValueString())
 	if err != nil {
-		// Litmus does not tell a missing project apart from other failures.
-		if exists, listErr := r.projectExists(ctx, state.ID.ValueString()); listErr == nil && !exists {
+		if r.isProjectGone(ctx, state.ID.ValueString()) {
 			resp.State.RemoveResource(ctx)
 			return
 		}
 		resp.Diagnostics.AddError(
 			"Error reading Litmus Chaos Project",
-			"Could not read Litmus Chaos Project ID "+state.ID.ValueString()+": "+err.Error(),
+			"Could not read Litmus Chaos Project ID "+state.ID.ValueString()+": "+err.Error()+goneHint,
 		)
 		return
 	}
@@ -186,45 +187,28 @@ func (r *projectResource) Delete(ctx context.Context, req resource.DeleteRequest
 
 	id := state.ID.ValueString()
 	if err := r.client.DeleteProject(ctx, id); err != nil {
-		// Someone else may have deleted it already.
-		if exists, listErr := r.projectExists(ctx, id); listErr == nil && !exists {
+		if r.isProjectGone(ctx, id) {
 			return
 		}
 		resp.Diagnostics.AddError(
 			"Error deleting Litmus Chaos Project",
-			"Could not delete Litmus Chaos project with ID "+id+": "+err.Error(),
+			"Could not delete Litmus Chaos project with ID "+id+": "+err.Error()+". Only owners of a project can delete it."+goneHint,
 		)
 	}
 }
 
-// projectExists looks for a project among those the caller is a member of.
-//
-// It fails on an empty page, because Litmus also answers that when it cannot read
-// its database, and nobody should lose their state to an outage.
-func (r *projectResource) projectExists(ctx context.Context, id string) (bool, error) {
-	const pageSize = 50 // the most that Litmus returns
+// goneHint follows errors that may come from a project that no longer exists.
+const goneHint = "\n\nIf the project was deleted outside Terraform, remove it from the state with `terraform state rm`."
 
-	for page := 0; ; page++ {
-		list, err := r.client.ListProjects(ctx, litmus.ListProjectsRequest{
-			SortBy:     litmus.ProjectSortByName,
-			Ascending:  true,
-			Pagination: &litmus.Pagination{Page: page, Limit: pageSize},
-		})
-		if err != nil {
-			return false, err
-		}
-		for _, project := range list.Projects {
-			if project.ID == id {
-				return true, nil
-			}
-		}
-		if len(list.Projects) == 0 {
-			return false, errors.New("no projects in the response from Litmus")
-		}
-		if (page+1)*pageSize >= list.Total {
-			return false, nil
-		}
-	}
+// isProjectGone reports whether a project was certainly deleted, after another request
+// for it failed: Litmus answers that request alike for missing and forbidden projects.
+//
+// Projects always have members, and admins can list those of any project, so none means
+// that it is gone. Other users get an error, and then nothing is certain. Do not look for
+// it in the list of projects instead: it only has those the caller is a member of.
+func (r *projectResource) isProjectGone(ctx context.Context, id string) bool {
+	members, err := r.client.ListMembers(ctx, id)
+	return err == nil && len(members) == 0
 }
 
 // ImportState imports the resource to the Terraform state.

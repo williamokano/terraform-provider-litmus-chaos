@@ -78,4 +78,4 @@ jobs:
       - run: make up
       - run: make testacc
       - if: failure()
-        run: docker compose -f dev/compose.yaml logs auth graphql proxy
+        run: docker compose -f dev/compose.yaml logs

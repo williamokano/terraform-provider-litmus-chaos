@@ -3,12 +3,12 @@
 page_title: "litmus-chaos_project Resource - terraform-provider-litmus-chaos"
 subcategory: ""
 description: |-
-  Manages a project. Destroying it permanently deletes the project from Litmus, which needs Litmus 3.10.0 or later.
+  Manages a project. Destroying it permanently deletes the project from Litmus, which needs Litmus 3.10.0 or later. Delete its environments first, because Litmus leaves them behind with their IDs still taken. To keep the project, use terraform state rm instead. Only owners of a project can rename or delete it.
 ---
 
 # litmus-chaos_project (Resource)
 
-Manages a project. Destroying it permanently deletes the project from Litmus, which needs Litmus 3.10.0 or later.
+Manages a project. Destroying it permanently deletes the project from Litmus, which needs Litmus 3.10.0 or later. Delete its environments first, because Litmus leaves them behind with their IDs still taken. To keep the project, use `terraform state rm` instead. Only owners of a project can rename or delete it.
 
 ## Example Usage
 

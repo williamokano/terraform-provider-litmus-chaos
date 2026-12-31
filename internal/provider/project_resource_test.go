@@ -3,15 +3,16 @@ package provider
 import (
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"regexp"
-	"strings"
 	"testing"
 
+	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
-	litmus "github.com/williamokano/litmus-chaos-thin-client"
 )
 
 const projectAddress = "litmus-chaos_project.test"
@@ -28,12 +29,12 @@ func TestAccProjectResource(t *testing.T) {
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		CheckDestroy: func(*terraform.State) error {
-			list, err := client.ListProjects(t.Context(), litmus.ListProjectsRequest{Name: name})
+			members, err := client.ListMembers(t.Context(), id)
 			if err != nil {
 				return err
 			}
-			if list.Total != 0 {
-				return fmt.Errorf("%d projects left in Litmus", list.Total)
+			if len(members) != 0 {
+				return fmt.Errorf("project %s is still in Litmus", id)
 			}
 			return nil
 		},
@@ -88,6 +89,7 @@ func TestAccProjectResource(t *testing.T) {
 					if value == id {
 						return fmt.Errorf("the project was not created again")
 					}
+					id = value
 					return nil
 				}),
 			},
@@ -95,49 +97,46 @@ func TestAccProjectResource(t *testing.T) {
 	})
 }
 
-func TestProjectExists(t *testing.T) {
-	page := func(total int, ids ...string) string {
-		for i, id := range ids {
-			ids[i] = fmt.Sprintf(`{"projectID":%q}`, id)
-		}
-		return fmt.Sprintf(`{"data":{"projects":[%s],"totalNumberOfProjects":%d}}`, strings.Join(ids, ","), total)
-	}
+func TestProjectFailures(t *testing.T) {
+	refused := answer{http.StatusUnauthorized, `{"error":"unauthorized"}`}
+	broken := answer{http.StatusInternalServerError, `{"error":"server_error"}`}
 	tests := map[string]struct {
-		status  int
-		pages   []string
-		want    bool
-		wantErr bool
+		request, members answer
+		wantGone         bool
 	}{
-		"found":             {200, []string{page(2, "other", "wanted")}, true, false},
-		"found later":       {200, []string{page(51, "other"), page(51, "wanted")}, true, false},
-		"missing":           {200, []string{page(1, "other")}, false, false},
-		"missing in all":    {200, []string{page(51, "other"), page(51, "another")}, false, false},
-		"no projects":       {200, []string{`{"message":"No projects found"}`}, false, true},
-		"fails half way":    {200, []string{page(51, "other"), `{"message":"No projects found"}`}, false, true},
-		"error from Litmus": {500, []string{`{"error":"server_error"}`}, false, true},
+		"gone, as admin":              {broken, answer{body: `{"data":null}`}, true},
+		"gone, and refused to delete": {refused, answer{body: `{"data":null}`}, true},
+		"owned by someone else":       {refused, answer{body: `{"data":[{"userID":"other"}]}`}, false},
+		"no access, or gone":          {refused, refused, false},
+		"outage":                      {broken, broken, false},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
-			calls := 0
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if got := r.URL.Query().Get("page"); got != fmt.Sprint(calls) || calls >= len(test.pages) {
-					t.Errorf("unexpected request for page %s", got)
-					w.WriteHeader(http.StatusTeapot)
-					return
-				}
-				w.WriteHeader(test.status)
-				_, _ = fmt.Fprint(w, test.pages[calls])
-				calls++
-			}))
-			defer server.Close()
-
-			client, err := litmus.New(t.Context(), server.URL, litmus.Credentials{Token: "token"})
-			if err != nil {
-				t.Fatal(err)
+			r := &projectResource{client: fakeLitmus(t, map[string]answer{
+				"/auth/get_project/id":             test.request,
+				"/auth/delete_project/id":          test.request,
+				"/auth/get_project_members/id/all": test.members,
+			})}
+			var schema fwresource.SchemaResponse
+			r.Schema(t.Context(), fwresource.SchemaRequest{}, &schema)
+			state := tfsdk.State{
+				Schema: schema.Schema,
+				Raw:    tftypes.NewValue(schema.Schema.Type().TerraformType(t.Context()), nil),
 			}
-			got, err := (&projectResource{client: client}).projectExists(t.Context(), "wanted")
-			if got != test.want || (err != nil) != test.wantErr {
-				t.Errorf("got %v, %v", got, err)
+			if diags := state.Set(t.Context(), projectResourceModel{ID: types.StringValue("id"), Name: types.StringValue("name")}); diags.HasError() {
+				t.Fatal(diags)
+			}
+
+			read := fwresource.ReadResponse{State: state}
+			r.Read(t.Context(), fwresource.ReadRequest{State: state}, &read)
+			if read.Diagnostics.HasError() == test.wantGone || read.State.Raw.IsNull() != test.wantGone {
+				t.Errorf("read: state = %v, %v", read.State.Raw, read.Diagnostics)
+			}
+
+			deleted := fwresource.DeleteResponse{State: state}
+			r.Delete(t.Context(), fwresource.DeleteRequest{State: state}, &deleted)
+			if deleted.Diagnostics.HasError() == test.wantGone {
+				t.Errorf("delete: %v", deleted.Diagnostics)
 			}
 		})
 	}

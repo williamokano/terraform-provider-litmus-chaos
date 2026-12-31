@@ -53,23 +53,24 @@ func (p *litmusChaosProvider) Metadata(_ context.Context, _ provider.MetadataReq
 // Schema defines the provider-level schema for configuration data.
 func (p *litmusChaosProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *provider.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Interact with Litmus Chaos Control Plane.",
+		Description: "Interact with Litmus Chaos Control Plane. " +
+			"The account must have changed its initial password, or Litmus refuses to create projects.",
 		Attributes: map[string]schema.Attribute{
 			"host": schema.StringAttribute{
-				Description: "URL of the Litmus Chaos Control Plane, such as `https://litmus.example.com`. May also be provided via `LITMUS_CHAOS_HOST` environment variable.",
+				Description: "URL of the Litmus Chaos Control Plane, such as `https://litmus.example.com`. Required, here or in the `LITMUS_CHAOS_HOST` environment variable.",
 				Optional:    true,
 			},
 			"username": schema.StringAttribute{
-				Description: "Username for Litmus Chaos server. May also be provided via `LITMUS_CHAOS_USERNAME` environment variable.",
+				Description: "Username for Litmus Chaos server. Needed with `password` when there is no token. May also be provided via `LITMUS_CHAOS_USERNAME` environment variable.",
 				Optional:    true,
 			},
 			"password": schema.StringAttribute{
-				Description: "Password for Litmus Chaos server. May also be provided via `LITMUS_CHAOS_PASSWORD` environment variable.",
+				Description: "Password for Litmus Chaos server. Needed with `username` when there is no token. May also be provided via `LITMUS_CHAOS_PASSWORD` environment variable.",
 				Optional:    true,
 				Sensitive:   true,
 			},
 			"token": schema.StringAttribute{
-				Description: "API Token for Litmus Chaos Control Plane API. May also be provided via `LITMUS_CHAOS_TOKEN` environment variable.",
+				Description: "API Token for Litmus Chaos Control Plane API. Takes precedence over `username` and `password`. May also be provided via `LITMUS_CHAOS_TOKEN` environment variable.",
 				Optional:    true,
 				Sensitive:   true,
 			},

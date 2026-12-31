@@ -4,7 +4,8 @@ name: Release
 # and creates the GitHub release; GoReleaser then adds the signed binaries, which the
 # Terraform Registry publishes.
 #
-# If the binaries fail after the tag was created, run it again with that tag.
+# If the binaries fail after the tag was created, run it again with that tag. It uses the
+# code and configuration of the tag.
 on:
   workflow_dispatch:
     inputs:
@@ -30,6 +31,22 @@ jobs:
         with:
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
           fetch-depth: 0 # both tools read the whole history
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false # nothing cached should end up in a release
+      - uses: crazy-max/ghaction-import-gpg@a5df6135843fedd691afbe38f541d68ee155b7fb # v7.1.0
+        id: gpg
+        with:
+          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
+          passphrase: ${{ secrets.PASSPHRASE }}
+      # Build and sign everything before anything becomes public.
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: "~> v2"
+          args: release --snapshot --clean
+        env:
+          GPG_FINGERPRINT: ${{ steps.gpg.outputs.fingerprint }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: ${{ !inputs.tag }}
         with:
@@ -38,22 +55,30 @@ jobs:
         run: npx --yes semantic-release@26
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Find the tag
+      - name: Find the tag to publish
         id: tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
         run: |
           git fetch --tags --force
-          echo "name=$(git tag --points-at HEAD --list 'v*' --sort=-v:refname | head -n 1)" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        if: steps.tag.outputs.name
-        with:
-          go-version-file: go.mod
-          cache: false # nothing cached should end up in a release
-      - uses: crazy-max/ghaction-import-gpg@a5df6135843fedd691afbe38f541d68ee155b7fb # v7.1.0
-        if: steps.tag.outputs.name
-        id: gpg
-        with:
-          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
-          passphrase: ${{ secrets.PASSPHRASE }}
+          if [ -z "$TAG" ]; then
+            tags=$(git tag --points-at HEAD --list 'v*' --sort=-v:refname)
+            TAG=${tags%%$'\n'*}
+          fi
+          if [ -z "$TAG" ]; then
+            echo "::warning::Nothing was released. See the output of semantic-release."
+            exit 0
+          fi
+          # Replacing published files would break the lock files of those who use them.
+          # Complete means every archive of the snapshot, plus checksums, signature and manifest.
+          archives=(dist/*.zip)
+          uploaded=$(gh release view "$TAG" --json assets --jq '.assets | length')
+          if [ "$uploaded" -ge $((${#archives[@]} + 3)) ]; then
+            echo "::warning::$TAG is already complete, so it was left alone."
+            exit 0
+          fi
+          echo "name=$TAG" >> "$GITHUB_OUTPUT"
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         if: steps.tag.outputs.name
         with:

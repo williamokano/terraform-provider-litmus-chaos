@@ -4,7 +4,8 @@ provider "litmus-chaos" {
   token = var.litmus_token
 }
 
-# A username and password also work. Avoid the admin user for automation.
+# A username and password also work, but only without a token, not even in
+# LITMUS_CHAOS_TOKEN. Avoid the admin user for automation.
 provider "litmus-chaos" {
   alias    = "user_pass"
   host     = "https://litmus.example.com"

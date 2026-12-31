@@ -22,7 +22,14 @@ Litmus 3.
 > **Destroying a project deletes it from Litmus**, for good, since version 0.3.0. Older
 > versions only removed it from the Terraform state. It needs Litmus 3.10.0 or later. To
 > keep a project, use `terraform state rm` instead. Litmus leaves the environments of a
-> deleted project behind, so delete them first.
+> deleted project behind, so delete them first. Only owners of a project can delete it.
+
+When a project was deleted outside Terraform, an admin account creates it again. Litmus
+does not tell other users whether it is gone, so they get an error and have to remove it
+from the state themselves.
+
+Since version 0.3.0 there are no builds for 32-bit Windows on ARM, which Go no longer
+supports.
 
 ## Usage
 
@@ -62,8 +69,11 @@ terraform import litmus-chaos_project.payments "96fc3e7d-33ad-4891-8be2-ae4a30ba
 
 ## Configuration
 
-Every setting can come from the provider block or from an environment variable. The
-provider block wins when both are set.
+Every setting can come from the provider block or from an environment variable. For each
+setting, the provider block wins. A token from either place wins over a username and
+password; set `token = ""` to ignore `LITMUS_CHAOS_TOKEN`.
+
+The account must have changed its initial password, or Litmus refuses to create projects.
 
 | Argument   | Environment variable    | Notes                                        |
 |------------|-------------------------|----------------------------------------------|
@@ -100,9 +110,10 @@ make testacc   # every test, against that Litmus
 make down      # stop it and delete its data
 ```
 
-To test against another Litmus, set `LITMUS_CHAOS_HOST` and the credentials as in
-[Configuration](#configuration). The tests create and delete projects, and create a user
-that Litmus cannot delete.
+The tests ignore the `LITMUS_CHAOS_*` variables, so they cannot reach a real Litmus by
+accident. To use another one, set `LITMUS_TEST_HOST`, `LITMUS_TEST_USERNAME` and
+`LITMUS_TEST_PASSWORD`, with an admin who has already changed the initial password. The
+tests create a user, which Litmus can only deactivate afterwards.
 
 Releases are cut by running the *Release* workflow, which picks the version from the
 commit messages.
