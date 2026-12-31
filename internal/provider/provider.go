@@ -55,7 +55,7 @@ func (p *litmusChaosProvider) Metadata(_ context.Context, _ provider.MetadataReq
 // Schema defines the provider-level schema for configuration data.
 func (p *litmusChaosProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *provider.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Interact with Litmus Chaos Control Plane. " +
+		Description: "Interact with Litmus Chaos Control Plane. Needs Terraform 1.11 or later. " +
 			"The account must have changed its initial password, or Litmus refuses to create projects. " +
 			"If the GraphQL API is not at `/api/query`, set its path in the `LITMUS_CHAOS_GRAPHQL_PATH` environment variable.",
 		Attributes: map[string]schema.Attribute{
@@ -270,6 +270,9 @@ func (p *litmusChaosProvider) Resources(_ context.Context) []func() resource.Res
 		NewEnvironmentResource,
 		NewProjectMemberResource,
 		NewInfrastructureResource,
+		NewUserResource,
+		NewHubResource,
+		NewProbeResource,
 	}
 }
 

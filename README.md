@@ -15,9 +15,16 @@ Published on the [Terraform Registry](https://registry.terraform.io/providers/wi
 | Resource    | `litmus-chaos_environment`    | Create, change, import, and delete environments                                |
 | Resource    | `litmus-chaos_project_member` | Invite users to a project, change their role, import, and remove them          |
 | Resource    | `litmus-chaos_infrastructure` | Register, import, and delete infrastructures, with the manifest of their agent |
+| Resource    | `litmus-chaos_hub`            | Add git repositories with faults to a project, change, import, and delete them |
+| Resource    | `litmus-chaos_probe`          | Create, change, import, and delete probes                                      |
+| Resource    | `litmus-chaos_user`           | Create users, set their password, import, and deactivate them                  |
 | Data source | `litmus-chaos_user`           | Look up a user's ID, name, email, and role by username                         |
 
 Chaos experiments are not supported yet.
+
+Since version 0.6.0 it needs Terraform 1.11 or later, which can use passwords and git
+credentials without storing them in the state. The manifest and access key of an
+infrastructure are still in the state, so keep it private.
 
 It is tested with Litmus 3.33.0. Versions 0.2.0 and older cannot manage projects on
 Litmus 3.
@@ -40,7 +47,7 @@ terraform {
   required_providers {
     litmus-chaos = {
       source  = "williamokano/litmus-chaos"
-      version = "~> 0.3"
+      version = "~> 0.6"
     }
   }
 }
@@ -108,7 +115,7 @@ which can be used without Terraform.
 ## Development
 
 You need [Go](https://go.dev/doc/install) 1.27 or later,
-[Terraform](https://developer.hashicorp.com/terraform/install), and Docker for the
+[Terraform](https://developer.hashicorp.com/terraform/install) 1.11 or later, and Docker for the
 acceptance tests.
 
 ```shell
