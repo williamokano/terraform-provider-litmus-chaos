@@ -369,6 +369,13 @@ func TestListProjects(t *testing.T) {
 	}
 }
 
+func TestIncompleteExperiments(t *testing.T) {
+	client := fakeLitmus(t, map[string]answer{"listExperiment": {body: `{"data":{"listExperiment":{"totalNoOfExperiments":2,"experiments":[{"experimentID":"1"}]}}}`}})
+	if _, err := listExperiments(t.Context(), client, "project"); err == nil {
+		t.Error("no error")
+	}
+}
+
 func TestIncompleteEnvironments(t *testing.T) {
 	client := fakeLitmus(t, map[string]answer{"listEnvironments": {body: `{"data":{"listEnvironments":{"totalNoOfEnvironments":2,"environments":[{"environmentID":"1"}]}}}`}})
 	if _, err := listEnvironments(t.Context(), client, "project"); err == nil {
@@ -394,6 +401,9 @@ func TestEachFilter(t *testing.T) {
 			{"id":"2","name":"two","tags":["a"],"isAvailable":false,"isDefault":false,"totalFaults":"0","totalExperiments":"0"}]}}`},
 		"listProbes": {body: `{"data":{"listProbes":[
 			{"name":"one","type":"httpProbe","tags":["a","b"]},{"name":"two","type":"cmdProbe","tags":["a"]}]}}`},
+		"listExperiment": {body: `{"data":{"listExperiment":{"totalNoOfExperiments":2,"experiments":[
+			{"experimentID":"1","name":"one","cronSyntax":"0 0 * * *","infra":{"infraID":"x"},"tags":["a","b"]},
+			{"experimentID":"2","name":"two","infra":{"infraID":"y"},"tags":["a"]}]}}}`},
 		"/auth/users": {body: `[{"userID":"1","username":"one","role":"admin"},{"userID":"2","username":"two","role":"user","deactivatedAt":1}]`},
 	})
 	text, yes, project := types.StringValue, types.BoolValue(true), types.StringValue("project")
@@ -435,6 +445,15 @@ func TestEachFilter(t *testing.T) {
 		m.ProjectID, m.Tags = project, orNullTags(m.Tags)
 		got := readDataSource(t, NewProbesDataSource(), client, m)
 		check(fmt.Sprint("probes ", i), namesOf(got.Probes, func(p probeItem) types.String { return p.Name }))
+	}
+	for i, m := range []experimentsModel{{NameRegex: regex}, {InfrastructureID: text("x")}, {Scheduled: yes}, {Tags: tags}} {
+		m.ProjectID, m.Tags = project, orNullTags(m.Tags)
+		got := readDataSource(t, NewExperimentsDataSource(), client, m)
+		check(fmt.Sprint("experiments ", i), namesOf(got.Experiments, func(e experimentItem) types.String { return e.Name }))
+	}
+	one := readDataSource(t, NewExperimentDataSource(), client, experimentItem{ProjectID: project, Name: text("two"), Tags: orNullTags(types.Set{})})
+	if one.ID.ValueString() != "2" || !one.Schedule.IsNull() {
+		t.Errorf("experiment = %+v", one)
 	}
 	for i, m := range []usersModel{{UsernameRegex: regex}, {Role: text("admin")}, {Active: yes}} {
 		got := readDataSource(t, NewUsersDataSource(), client, m)
@@ -531,13 +550,13 @@ func TestListFailures(t *testing.T) {
 	broken := answer{status: http.StatusBadGateway}
 	client := fakeLitmus(t, map[string]answer{
 		"/auth/list_projects": broken, "/auth/users": broken, "/auth/get_project/project": broken, "/auth/get_project_role/project": broken,
-		"listEnvironments": broken, "listInfras": broken, "listChaosHub": broken, "listProbes": broken,
+		"listEnvironments": broken, "listInfras": broken, "listChaosHub": broken, "listProbes": broken, "listExperiment": broken,
 	})
 	for _, d := range []datasource.DataSource{
 		NewProjectsDataSource(), NewEnvironmentsDataSource(), NewInfrastructuresDataSource(), NewProjectMembersDataSource(),
 		NewHubsDataSource(), NewProbesDataSource(), NewUsersDataSource(),
 		NewProjectDataSource(), NewEnvironmentDataSource(), NewInfrastructureDataSource(), NewProjectMemberDataSource(),
-		NewHubDataSource(), NewProbeDataSource(),
+		NewHubDataSource(), NewProbeDataSource(), NewExperimentDataSource(), NewExperimentsDataSource(),
 	} {
 		var schema datasource.SchemaResponse
 		d.Schema(t.Context(), datasource.SchemaRequest{}, &schema)

@@ -115,11 +115,28 @@ func changeInitialPassword(t *testing.T, host string, credentials litmus.Credent
 }
 
 // fakeLitmus serves fixed answers, by GraphQL operation or by path, and fails the test on
-// any other request.
-func fakeLitmus(t *testing.T, answers map[string]answer) *litmus.Client {
+// any other request. With the key "agent", questions to agents get that
+// answer, or none if it is empty.
+func fakeLitmus(t *testing.T, answers map[string]answer, options ...litmus.Option) *litmus.Client {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := r.URL.Path
+		if r.Header.Get("Upgrade") == "websocket" {
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			message := `{"type":"data","id":"1","payload":{"data":` + answers["agent"].body + `}}`
+			frame := []byte{0x81, 126, byte(len(message) >> 8), byte(len(message))} // text with a length of 16 bits
+			_, _ = conn.Write([]byte("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"))
+			if answers["agent"].body != "" {
+				_, _ = conn.Write(append(frame, message...))
+			}
+			_, _ = io.Copy(io.Discard, conn) // until the client closes it
+			return
+		}
 		if key == "/api/query" {
 			var body struct{ Query string }
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -137,7 +154,7 @@ func fakeLitmus(t *testing.T, answers map[string]answer) *litmus.Client {
 		_, _ = w.Write([]byte(answer.body))
 	}))
 	t.Cleanup(server.Close)
-	client, err := litmus.New(t.Context(), server.URL, litmus.Credentials{Token: "token"})
+	client, err := litmus.New(t.Context(), server.URL, litmus.Credentials{Token: "token"}, options...)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -17,13 +17,14 @@ Published on the [Terraform Registry](https://registry.terraform.io/providers/wi
 | Resource    | `litmus-chaos_infrastructure` | Register, import, and delete infrastructures, with the manifest of their agent |
 | Resource    | `litmus-chaos_hub`            | Add git repositories with faults to a project, change, import, and delete them |
 | Resource    | `litmus-chaos_probe`          | Create, change, import, and delete probes                                      |
+| Resource    | `litmus-chaos_experiment`     | Create, change, schedule, import, and delete experiments                       |
 | Resource    | `litmus-chaos_user`           | Create users, set their password, import, and deactivate them                  |
 
 There are data sources for all of them. The singular ones, such as `litmus-chaos_project`,
 look up one by ID or name. The plural ones, such as `litmus-chaos_projects`, list the ones
 that match some filters, such as a regular expression for the name, tags or a type.
 
-Chaos experiments are not supported yet.
+Terraform saves experiments and can enable their schedule, but never runs one by itself.
 
 Since version 0.6.0 it needs Terraform 1.11 or later, which can use passwords and git
 credentials without storing them in the state. The manifest and access key of an
