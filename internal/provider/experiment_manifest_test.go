@@ -254,3 +254,28 @@ func TestIsSameManifestAfterFixingProbes(t *testing.T) {
 		}
 	}
 }
+
+// Litmus treats these differently, so they have to be in the plan.
+func TestIsSameManifestFindsRealDifferences(t *testing.T) {
+	const good = `[{"name":"web","mode":"SOT"}]`
+	original := workflowYAML("a", "b", "0 0 * * *", "web")
+	replace := func(before, after string) string {
+		if !strings.Contains(original, before) {
+			t.Fatalf("no %q in the manifest", before)
+		}
+		return strings.Replace(original, before, after, 1)
+	}
+	for name, test := range map[string]struct {
+		state, config string
+		fromLitmus    bool
+	}{
+		"order of the probe in Litmus":  {saved(t, replace(good, `[{"mode":"SOT","name":"web"}]`), true), original, true},
+		"spaces of the probe in Litmus": {saved(t, replace(good, `[ {"name":"web","mode":"SOT"}]`), true), original, true},
+		"quotes":                        {replace("spec: {}", "spec: {x: yes}"), replace("spec: {}", `spec: {x: "yes"}`), false},
+		"quotes, from Litmus":           {saved(t, replace("spec: {}", "spec: {x: yes}"), true), replace("spec: {}", `spec: {x: "yes"}`), true},
+	} {
+		if isSameManifest(test.state, test.config, test.fromLitmus) {
+			t.Errorf("%s: not found", name)
+		}
+	}
+}
