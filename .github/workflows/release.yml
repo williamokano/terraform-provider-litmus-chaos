@@ -66,6 +66,21 @@ jobs:
         if: ${{ !inputs.tag }}
         with:
           node-version: 26
+      - name: Check that no release is unfinished
+        if: ${{ !inputs.tag }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          drafts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft) | .tag_name')
+          for tag in $drafts; do
+            # Without a tag it is not from this workflow. On this commit, it is finished below.
+            commit=$(git rev-parse --quiet --verify "refs/tags/$tag^{commit}") || continue
+            if [ "$commit" != "$(git rev-parse HEAD)" ]; then
+              echo "::error::$tag is unfinished. Run this again with that tag, or delete its draft."
+              exit 1
+            fi
+          done
       - if: ${{ !inputs.tag }}
         run: npx --yes semantic-release@26
         env:
@@ -85,17 +100,17 @@ jobs:
             echo "::warning::Nothing was released. See the output of semantic-release."
             exit 0
           fi
-          # semantic-release may have failed after pushing the tag.
-          if ! draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2> error.txt); then
-            cat error.txt
-            grep -q 'release not found' error.txt
-            gh release create "$TAG" --draft --title "$TAG" --verify-tag --generate-notes
-            draft=true
-          fi
-          # Replacing published files would break the lock files of those who use them.
-          if [ "$draft" = false ]; then
+          # The list fails on any error, while "gh release view" may take one for a missing release.
+          drafts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == env.TAG) | .draft')
+          if grep -qx false <<< "$drafts"; then
+            # Replacing published files would break the lock files of those who use them.
             echo "::warning::$TAG is already published, so it was left alone."
             exit 0
+          fi
+          if [ -z "$drafts" ]; then
+            # semantic-release failed after pushing the tag.
+            gh release create "$TAG" --draft --title "$TAG" --verify-tag --generate-notes
           fi
           echo "name=$TAG" >> "$GITHUB_OUTPUT"
 
@@ -121,7 +136,22 @@ jobs:
         with:
           gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
           passphrase: ${{ secrets.PASSPHRASE }}
+      # Running only this job again does not repeat the check of the previous one.
+      - name: Check that it is still a draft
+        id: draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          drafts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == env.TAG) | .draft')
+          if grep -qx false <<< "$drafts"; then
+            echo "::warning::$TAG is already published, so it was left alone."
+          else
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        if: steps.draft.outputs.found
         with:
           version: "~> v2"
           args: release --clean

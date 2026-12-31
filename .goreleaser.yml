@@ -51,9 +51,11 @@ signs:
       - "--detach-sign"
       - "${artifact}"
 release:
-  # The Terraform Registry reads a release once, when it is published, so it has to be
-  # complete by then. semantic-release leaves a draft, published here after the uploads.
+  # The Terraform Registry reads a release when it is published, so it has to be complete
+  # by then. semantic-release leaves a draft, published here after the uploads.
   use_existing_draft: true
+  # Finishing an old release must not make it the latest one.
+  make_latest: legacy
   # Lets the workflow finish a release that failed half way. It never touches published ones.
   replace_existing_artifacts: true
   extra_files:
