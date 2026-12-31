@@ -271,6 +271,8 @@ func (p *litmusChaosProvider) DataSources(_ context.Context) []func() datasource
 		NewHubsDataSource,
 		NewProbeDataSource,
 		NewProbesDataSource,
+		NewExperimentDataSource,
+		NewExperimentsDataSource,
 		NewUserDataSource,
 		NewUsersDataSource,
 	}
@@ -286,6 +288,7 @@ func (p *litmusChaosProvider) Resources(_ context.Context) []func() resource.Res
 		NewUserResource,
 		NewHubResource,
 		NewProbeResource,
+		NewExperimentResource,
 	}
 }
 
