@@ -38,7 +38,7 @@ resource "litmus-chaos_environment" "staging" {
 ### Optional
 
 - `description` (String) Description of the environment. Empty by default.
-- `id` (String) ID of the environment. Litmus needs it to be unique across all projects, so by default it is the name followed by random characters. Changing it creates a new environment.
+- `id` (String) ID of the environment. Litmus needs it to be unique across all projects, so by default it is the name followed by random characters. A chosen ID stays taken if the project is deleted before the environment, and does not work with `create_before_destroy`. Changing it creates a new environment.
 - `tags` (Set of String) Tags of the environment. None by default.
 
 ## Import

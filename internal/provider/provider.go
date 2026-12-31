@@ -56,7 +56,8 @@ func (p *litmusChaosProvider) Metadata(_ context.Context, _ provider.MetadataReq
 func (p *litmusChaosProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *provider.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description: "Interact with Litmus Chaos Control Plane. " +
-			"The account must have changed its initial password, or Litmus refuses to create projects.",
+			"The account must have changed its initial password, or Litmus refuses to create projects. " +
+			"If the GraphQL API is not at `/api/query`, set its path in the `LITMUS_CHAOS_GRAPHQL_PATH` environment variable.",
 		Attributes: map[string]schema.Attribute{
 			"host": schema.StringAttribute{
 				Description: "URL of the Litmus Chaos Control Plane, such as `https://litmus.example.com`. Required, here or in the `LITMUS_CHAOS_HOST` environment variable.",

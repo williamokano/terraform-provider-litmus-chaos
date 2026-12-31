@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -61,7 +63,8 @@ func (r *environmentResource) Schema(_ context.Context, _ resource.SchemaRequest
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Description: "ID of the environment. Litmus needs it to be unique across all projects, so by default it is " +
-					"the name followed by random characters. Changing it creates a new environment.",
+					"the name followed by random characters. A chosen ID stays taken if the project is deleted before the environment, and does not work with " +
+					"`create_before_destroy`. Changing it creates a new environment.",
 				Optional:   true,
 				Computed:   true,
 				Validators: notEmpty,
@@ -100,7 +103,7 @@ func (r *environmentResource) Schema(_ context.Context, _ resource.SchemaRequest
 				Optional:    true,
 				Computed:    true,
 				Default:     setdefault.StaticValue(types.SetValueMust(types.StringType, nil)),
-				Validators:  []validator.Set{setvalidator.ValueStringsAre(notEmpty...)},
+				Validators:  []validator.Set{setvalidator.NoNullValues(), setvalidator.ValueStringsAre(notEmpty...)},
 			},
 		},
 	}
@@ -125,11 +128,15 @@ func (r *environmentResource) Create(ctx context.Context, req resource.CreateReq
 		Description: plan.Description.ValueString(),
 		Tags:        tags,
 	})
-	if err != nil {
-		detail := "Could not create the environment: " + err.Error()
+	if err != nil && plan.ID.ValueString() == "" {
+		// Litmus may have created it even if the answer was lost. Nobody else has this ID.
+		environment = r.findCreated(ctx, plan.ProjectID.ValueString(), id)
+	}
+	if environment == nil {
+		detail := "Could not create the environment with ID \"" + id + "\": " + err.Error()
 		if strings.Contains(err.Error(), "duplicate key") {
-			detail += "\n\nAnother environment has the ID \"" + id + "\", maybe in another project. " +
-				"Choose a different one, or leave it out to generate it."
+			detail += "\n\nAnother environment has that ID. It may be in another project, or left behind by a deleted one. " +
+				"Choose a different ID, leave it out to generate one, or use `terraform import` if the environment is yours."
 		}
 		resp.Diagnostics.AddError("Error creating Litmus Chaos Environment", detail)
 		return
@@ -137,6 +144,35 @@ func (r *environmentResource) Create(ctx context.Context, req resource.CreateReq
 
 	plan.ID = types.StringValue(environment.ID)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// findCreated looks for an environment after failing to create it. It returns nil if it is not
+// there. It also works when Terraform was interrupted.
+func (r *environmentResource) findCreated(ctx context.Context, projectID, id string) *litmus.Environment {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	environment, err := r.find(ctx, projectID, id)
+	if err != nil {
+		return nil
+	}
+	return environment
+}
+
+// find returns an environment, or nil if it certainly does not exist.
+//
+// It lists them because the error of GetEnvironment for a missing environment is the same
+// text from the database that Litmus sends when, for example, it is the user that is missing.
+func (r *environmentResource) find(ctx context.Context, projectID, id string) (*litmus.Environment, error) {
+	list, err := r.client.ListEnvironments(ctx, projectID, litmus.ListEnvironmentsRequest{IDs: []string{id}})
+	if err != nil {
+		return nil, err
+	}
+	for _, environment := range list.Environments {
+		if environment.ID == id {
+			return &environment, nil
+		}
+	}
+	return nil, nil
 }
 
 // newEnvironmentID follows the control plane, which suggests the name without some
@@ -153,13 +189,16 @@ func (r *environmentResource) Read(ctx context.Context, req resource.ReadRequest
 		return
 	}
 
-	environment, err := r.client.GetEnvironment(ctx, state.ProjectID.ValueString(), state.ID.ValueString())
-	if r.isGone(ctx, state, err) {
-		resp.State.RemoveResource(ctx)
-		return
+	environment, err := r.find(ctx, state.ProjectID.ValueString(), state.ID.ValueString())
+	if err != nil && r.isLeftBehind(ctx, state, &resp.Diagnostics) {
+		err = nil
 	}
 	if err != nil {
 		resp.Diagnostics.AddError("Error reading Litmus Chaos Environment", "Could not read the environment: "+err.Error())
+		return
+	}
+	if environment == nil {
+		resp.State.RemoveResource(ctx)
 		return
 	}
 
@@ -185,7 +224,11 @@ func (r *environmentResource) Update(ctx context.Context, req resource.UpdateReq
 	})
 	if err == nil {
 		// Litmus also reports success when the environment does not exist.
-		_, err = r.client.GetEnvironment(ctx, plan.ProjectID.ValueString(), plan.ID.ValueString())
+		var environment *litmus.Environment
+		environment, err = r.find(ctx, plan.ProjectID.ValueString(), plan.ID.ValueString())
+		if err == nil && environment == nil {
+			err = errors.New("it was deleted outside Terraform. Apply again to create it")
+		}
 	}
 	if err != nil {
 		resp.Diagnostics.AddError("Error updating Litmus Chaos Environment", "Could not update the environment: "+err.Error())
@@ -202,8 +245,14 @@ func (r *environmentResource) Delete(ctx context.Context, req resource.DeleteReq
 		return
 	}
 
-	err := r.client.DeleteEnvironment(ctx, state.ProjectID.ValueString(), state.ID.ValueString())
-	if err != nil && !r.isGone(ctx, state, err) {
+	projectID, id := state.ProjectID.ValueString(), state.ID.ValueString()
+	if err := r.client.DeleteEnvironment(ctx, projectID, id); err != nil {
+		if environment, findErr := r.find(ctx, projectID, id); findErr == nil && environment == nil {
+			return
+		}
+		if r.isLeftBehind(ctx, state, &resp.Diagnostics) {
+			return
+		}
 		resp.Diagnostics.AddError("Error deleting Litmus Chaos Environment", "Could not delete the environment: "+err.Error())
 	}
 }
@@ -222,9 +271,18 @@ func (r *environmentResource) ImportState(ctx context.Context, req resource.Impo
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), id)...)
 }
 
-// isGone reports whether err means that the environment, or its whole project, was deleted.
-func (r *environmentResource) isGone(ctx context.Context, state environmentResourceModel, err error) bool {
-	return errors.Is(err, litmus.ErrNotFound) || err != nil && isProjectGone(ctx, r.client, state.ProjectID.ValueString())
+// isLeftBehind reports whether the project of an environment was deleted. Litmus keeps the
+// environment then, but nobody can reach it anymore, so all there is left is to warn.
+func (r *environmentResource) isLeftBehind(ctx context.Context, state environmentResourceModel, diags *diag.Diagnostics) bool {
+	if !isProjectGone(ctx, r.client, state.ProjectID.ValueString()) {
+		return false
+	}
+	diags.AddWarning(
+		"Litmus Chaos Environment left behind",
+		"The project of the environment with ID \""+state.ID.ValueString()+"\" was deleted before it. "+
+			"Litmus keeps such environments out of reach, so that ID cannot be used again.",
+	)
+	return true
 }
 
 // tags never returns nil, which would keep the current tags when updating.
@@ -235,10 +293,10 @@ func (m *environmentResourceModel) tags(ctx context.Context, diags *diag.Diagnos
 }
 
 func (m *environmentResourceModel) set(ctx context.Context, environment *litmus.Environment) diag.Diagnostics {
-	tags := environment.Tags
-	if tags == nil {
-		tags = []string{}
-	}
+	// Litmus accepts repeated tags, and sets do not.
+	tags := append([]string{}, environment.Tags...)
+	slices.Sort(tags)
+	tags = slices.Compact(tags)
 	var diags diag.Diagnostics
 	m.Name = types.StringValue(environment.Name)
 	m.Type = types.StringValue(string(environment.Type))

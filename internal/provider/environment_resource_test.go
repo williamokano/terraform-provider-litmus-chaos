@@ -1,12 +1,17 @@
 package provider
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"regexp"
+	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -49,6 +54,13 @@ resource "litmus-chaos_environment" "test" {
 		return err
 	}
 
+	isGone := func(projectID, id string) error {
+		if _, err := client.GetEnvironment(t.Context(), projectID, id); !errors.Is(err, litmus.ErrNotFound) {
+			return fmt.Errorf("environment %s is still in Litmus: %w", id, err)
+		}
+		return nil
+	}
+
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		CheckDestroy: func(*terraform.State) error {
@@ -61,6 +73,11 @@ resource "litmus-chaos_environment" "test" {
 			{
 				Config:      config(`name = "x"` + "\n" + `type = "STAGING"`),
 				ExpectError: regexp.MustCompile("NON_PROD"),
+			},
+			{
+				Config:      config(`name = "x"` + "\n" + `type = "PROD"` + "\n" + `tags = [null]`),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile("(?i)null"),
 			},
 			{
 				Config: minimal,
@@ -153,6 +170,7 @@ resource "litmus-chaos_environment" "other" {
   type = "NON_PROD"`, project)),
 				ConfigPlanChecks: action(plancheck.ResourceActionReplace),
 				Check: resource.ComposeAggregateTestCheckFunc(
+					func(*terraform.State) error { return isGone(projectID, id) },
 					remember, resource.TestCheckResourceAttr(address, "id", project),
 				),
 			},
@@ -168,42 +186,55 @@ resource "litmus-chaos_environment" "clash" {
   type       = "PROD"
 }
 `, project),
-				ExpectError: regexp.MustCompile("Another environment has the ID"),
+				ExpectError: regexp.MustCompile("Another environment has that ID"),
+			},
+			{
+				// Destroys the environment and keeps its project.
+				Config: fmt.Sprintf("resource \"litmus-chaos_project\" \"test\" {\n  name = %q\n}\n", project),
+				Check:  func(*terraform.State) error { return isGone(projectID, id) },
 			},
 		},
 	})
 }
 
 func TestEnvironmentFailures(t *testing.T) {
-	denied := answer{body: `{"errors":[{"message":"permission_denied"}]}`}
+	const noDocuments = "mongo: no documents in result"
+	fails := func(message string) answer { return answer{body: `{"errors":[{"message":"` + message + `"}]}`} }
+	denied := fails("permission_denied: rpc error: code = Unknown desc = auth gRPC - Unauthorized")
+	noUser := fails("permission_denied: rpc error: code = Unknown desc = " + noDocuments)
 	broken := answer{http.StatusInternalServerError, `{"error":"server_error"}`}
+	projectGone := answer{http.StatusBadRequest, `{"error":"project does not exist"}`}
+	noRole := answer{body: `{"role":"N/A"}`}
 	tests := map[string]struct {
-		request, role answer
-		wantGone      bool
+		list, remove, role answer
+		wantGone, wantWarn bool
 	}{
-		"gone":          {answer{body: `{"errors":[{"message":"mongo: no documents in result"}]}`}, broken, true},
-		"project gone":  {denied, answer{http.StatusBadRequest, `{"error":"project does not exist"}`}, true},
-		"not a member":  {denied, answer{body: `{"role":"N/A"}`}, false},
-		"outage":        {broken, broken, false},
-		"token expired": {denied, answer{http.StatusUnauthorized, `{"error":"unauthorized"}`}, false},
+		"gone":            {list: environmentList(), remove: fails(noDocuments), role: noRole, wantGone: true},
+		"project gone":    {list: denied, remove: denied, role: projectGone, wantGone: true, wantWarn: true},
+		"not a member":    {list: denied, remove: denied, role: noRole},
+		"user is missing": {list: noUser, remove: noUser, role: noRole},
+		"outage":          {list: broken, remove: broken, role: broken},
+		"token expired":   {list: denied, remove: denied, role: answer{http.StatusUnauthorized, `{"error":"unauthorized"}`}},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
 			r := &environmentResource{client: fakeLitmus(t, map[string]answer{
-				"/api/query":                     test.request,
+				"listEnvironments":               test.list,
+				"deleteEnvironment":              test.remove,
 				"/auth/get_project_role/project": test.role,
 			})}
 			state := environmentState(t, r)
 
 			read := fwresource.ReadResponse{State: state}
 			r.Read(t.Context(), fwresource.ReadRequest{State: state}, &read)
-			if read.Diagnostics.HasError() == test.wantGone || read.State.Raw.IsNull() != test.wantGone {
+			if read.Diagnostics.HasError() == test.wantGone || read.State.Raw.IsNull() != test.wantGone ||
+				(read.Diagnostics.WarningsCount() > 0) != test.wantWarn {
 				t.Errorf("read: state = %v, %v", read.State.Raw, read.Diagnostics)
 			}
 
 			deleted := fwresource.DeleteResponse{State: state}
 			r.Delete(t.Context(), fwresource.DeleteRequest{State: state}, &deleted)
-			if deleted.Diagnostics.HasError() == test.wantGone {
+			if deleted.Diagnostics.HasError() == test.wantGone || (deleted.Diagnostics.WarningsCount() > 0) != test.wantWarn {
 				t.Errorf("delete: %v", deleted.Diagnostics)
 			}
 		})
@@ -213,14 +244,98 @@ func TestEnvironmentFailures(t *testing.T) {
 // Litmus reports success when it updates an environment that does not exist.
 func TestUpdateMissingEnvironment(t *testing.T) {
 	r := &environmentResource{client: fakeLitmus(t, map[string]answer{
-		"/api/query": {body: `{"data":{"updateEnvironment":"ok"}}`},
+		"updateEnvironment": {body: `{"data":{"updateEnvironment":"ok"}}`},
+		"listEnvironments":  environmentList(),
 	})}
 	state := environmentState(t, r)
 	resp := fwresource.UpdateResponse{State: state}
 	r.Update(t.Context(), fwresource.UpdateRequest{Plan: tfsdk.Plan(state), State: state}, &resp)
-	if !resp.Diagnostics.HasError() {
-		t.Error("the update succeeded")
+	if !strings.Contains(fmt.Sprint(resp.Diagnostics), "deleted outside Terraform") {
+		t.Errorf("diagnostics = %v", resp.Diagnostics)
 	}
+}
+
+func TestReadRepeatedTags(t *testing.T) {
+	r := &environmentResource{client: fakeLitmus(t, map[string]answer{"listEnvironments": environmentList("id")})}
+	state := environmentState(t, r)
+	resp := fwresource.ReadResponse{State: state}
+	r.Read(t.Context(), fwresource.ReadRequest{State: state}, &resp)
+	var got environmentResourceModel
+	resp.Diagnostics.Append(resp.State.Get(t.Context(), &got)...)
+	want := types.SetValueMust(types.StringType, []attr.Value{types.StringValue("a"), types.StringValue("b")})
+	if resp.Diagnostics.HasError() || !got.Tags.Equal(want) {
+		t.Errorf("tags = %v, %v", got.Tags, resp.Diagnostics)
+	}
+}
+
+// The answer to a creation can be lost, for example in a timeout of a proxy.
+func TestCreateWithLostAnswer(t *testing.T) {
+	tests := map[string]struct {
+		id        types.String
+		created   bool
+		wantState bool
+	}{
+		"generated ID, created":     {types.StringUnknown(), true, true},
+		"generated ID, not created": {types.StringUnknown(), false, false},
+		"chosen ID":                 {types.StringValue("mine"), true, false}, // it may be of someone else
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			var id string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				var body struct {
+					Query     string
+					Variables struct {
+						Request struct{ EnvironmentID string }
+					}
+				}
+				if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				if strings.Contains(body.Query, "createEnvironment") {
+					id = body.Variables.Request.EnvironmentID
+					w.WriteHeader(http.StatusGatewayTimeout)
+					return
+				}
+				list := environmentList()
+				if test.created {
+					list = environmentList(id)
+				}
+				_, _ = w.Write([]byte(list.body))
+			}))
+			defer server.Close()
+			client, err := litmus.New(t.Context(), server.URL, litmus.Credentials{Token: "token"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := &environmentResource{client: client}
+			state := environmentState(t, r)
+			plan := tfsdk.Plan(state)
+			if diags := plan.SetAttribute(t.Context(), path.Root("id"), test.id); diags.HasError() {
+				t.Fatal(diags)
+			}
+			state.RemoveResource(t.Context())
+
+			resp := fwresource.CreateResponse{State: state}
+			r.Create(t.Context(), fwresource.CreateRequest{Plan: plan}, &resp)
+			if resp.State.Raw.IsNull() == test.wantState || resp.Diagnostics.HasError() == test.wantState {
+				t.Fatalf("state = %v, %v", resp.State.Raw, resp.Diagnostics)
+			}
+			if !test.wantState && !strings.Contains(fmt.Sprint(resp.Diagnostics), id) {
+				t.Errorf("the error does not say the ID: %v", resp.Diagnostics)
+			}
+		})
+	}
+}
+
+// environmentList is the answer of Litmus with these environments, whose tags are repeated.
+func environmentList(ids ...string) answer {
+	environments := make([]string, len(ids))
+	for i, id := range ids {
+		environments[i] = fmt.Sprintf(`{"environmentID":%q,"name":"name","type":"PROD","tags":["a","b","a"]}`, id)
+	}
+	return answer{body: fmt.Sprintf(`{"data":{"listEnvironments":{"totalNoOfEnvironments":%d,"environments":[%s]}}}`,
+		len(ids), strings.Join(environments, ","))}
 }
 
 func environmentState(t *testing.T, r *environmentResource) tfsdk.State {
