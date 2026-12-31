@@ -1,13 +1,10 @@
 package provider
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
 	"maps"
 	"net/http"
-	"os"
-	"os/exec"
 	"regexp"
 	"testing"
 
@@ -170,7 +167,6 @@ resource "terraform_data" "test" {
   input = "Another"
 }
 `,
-				SkipFunc:    func() (bool, error) { return !hasTerraformData(t), nil },
 				ExpectError: regexp.MustCompile("cannot change the description"),
 			},
 			{
@@ -183,8 +179,7 @@ resource "terraform_data" "test" {
   triggers_replace = "new"
 }
 `,
-				SkipFunc: func() (bool, error) { return !hasTerraformData(t), nil },
-				Check:    inLitmus,
+				Check: inLitmus,
 			},
 			{
 				// Leaving them out accepts the ones in Litmus.
@@ -196,14 +191,6 @@ resource "terraform_data" "test" {
 			},
 		},
 	})
-}
-
-// hasTerraformData reports whether this Terraform has the terraform_data resource, since 1.4.
-func hasTerraformData(t *testing.T) bool {
-	t.Helper()
-	path := cmp.Or(os.Getenv("TF_ACC_TERRAFORM_PATH"), "terraform")
-	out, err := exec.CommandContext(t.Context(), path, "version").Output()
-	return err != nil || !regexp.MustCompile(`v1\.[0-3]\.`).Match(out)
 }
 
 // The state of v0.3.0 has no description nor tags.
