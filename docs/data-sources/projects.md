@@ -3,12 +3,12 @@
 page_title: "litmus-chaos_projects Data Source - terraform-provider-litmus-chaos"
 subcategory: ""
 description: |-
-  Lists the projects that the account is a member of, even for admins, and that match every filter.
+  Lists the projects that the account is a member of, even for admins, and that match every filter. Litmus leaves out projects with a deactivated owner.
 ---
 
 # litmus-chaos_projects (Data Source)
 
-Lists the projects that the account is a member of, even for admins, and that match every filter.
+Lists the projects that the account is a member of, even for admins, and that match every filter. Litmus leaves out projects with a deactivated owner.
 
 ## Example Usage
 

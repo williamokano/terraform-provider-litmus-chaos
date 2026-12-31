@@ -37,7 +37,7 @@ data "litmus-chaos_project_member" "jane" {
 
 ### Read-Only
 
-- `email` (String) Email. Null when the user had none when they were invited. Null for the user who created the project, because Litmus does not keep it.
+- `email` (String) Email when the user joined or was invited. Null when they had none.
 - `invitation` (String) `Accepted` for members and `Pending` for invited users.
-- `name` (String) Display name. Null when the user had none when they were invited. Null for the user who created the project, because Litmus does not keep it.
+- `name` (String) Display name when the user joined or was invited. Null when they had none.
 - `role` (String) Role in the project: `Owner`, `Executor` or `Viewer`.

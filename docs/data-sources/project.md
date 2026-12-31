@@ -30,7 +30,7 @@ data "litmus-chaos_project" "by_id" {
 ### Optional
 
 - `id` (String) ID of the project. Either this or `name` is needed.
-- `name` (String) Name of the project. It only finds the projects that the account is a member of, even for admins.
+- `name` (String) Name of the project. It only finds the projects that the account is a member of, even for admins. Projects with a deactivated owner are only found by ID.
 
 ### Read-Only
 

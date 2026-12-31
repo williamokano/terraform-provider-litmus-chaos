@@ -52,8 +52,8 @@ Read-Only:
 - `branch` (String) Branch of the repository. Null for zip files.
 - `default` (Boolean) Whether it is the hub that comes with Litmus.
 - `description` (String) Description of the hub.
-- `experiments` (Number) How many experiments it has.
-- `faults` (Number) How many faults it has.
+- `experiments` (Number) How many experiments it has. Also 0 when Litmus cannot read them.
+- `faults` (Number) How many faults it has. Also 0 when Litmus cannot read them.
 - `id` (String) ID of the hub.
 - `name` (String) Name of the hub.
 - `project_id` (String) ID of the project.

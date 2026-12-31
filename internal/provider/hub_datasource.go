@@ -49,8 +49,8 @@ func hubAttributes() map[string]schema.Attribute {
 		"auth_type":   computedString("How Litmus logs in to the repository: `NONE`, `BASIC`, `TOKEN` or `SSH`."),
 		"default":     computedBool("Whether it is the hub that comes with Litmus."),
 		"available":   computedBool("Whether Litmus has a copy of the repository. Always `false` for zip files, even when they work."),
-		"faults":      schema.Int64Attribute{Description: "How many faults it has.", Computed: true},
-		"experiments": schema.Int64Attribute{Description: "How many experiments it has.", Computed: true},
+		"faults":      schema.Int64Attribute{Description: "How many faults it has. Also 0 when Litmus cannot read them.", Computed: true},
+		"experiments": schema.Int64Attribute{Description: "How many experiments it has. Also 0 when Litmus cannot read them.", Computed: true},
 	}
 }
 
@@ -67,7 +67,7 @@ func NewHubDataSource() datasource.DataSource {
 		schema:     schema.Schema{Description: "Looks up a hub of a project by ID or name, even the default one.", Attributes: attributes},
 		validators: []datasource.ConfigValidator{datasourcevalidator.ExactlyOneOf(path.MatchRoot("id"), path.MatchRoot("name"))},
 		read: func(ctx context.Context, client *litmus.Client, model *hubItem, diags *diag.Diagnostics) {
-			hubs, err := client.ListHubs(ctx, model.ProjectID.ValueString(), litmus.ListHubsRequest{})
+			hubs, err := listHubs(ctx, client, model.ProjectID.ValueString())
 			if err != nil {
 				addReadError(ctx, client, "Hub", model.ProjectID.ValueString(), err, diags)
 				return
@@ -98,7 +98,7 @@ func NewHubsDataSource() datasource.DataSource {
 			},
 		},
 		read: func(ctx context.Context, client *litmus.Client, model *hubsModel, diags *diag.Diagnostics) {
-			hubs, err := client.ListHubs(ctx, model.ProjectID.ValueString(), litmus.ListHubsRequest{})
+			hubs, err := listHubs(ctx, client, model.ProjectID.ValueString())
 			if err != nil {
 				addReadError(ctx, client, "Hubs", model.ProjectID.ValueString(), err, diags)
 				return
@@ -109,6 +109,15 @@ func NewHubsDataSource() datasource.DataSource {
 			}, func(h litmus.Hub) hubItem { return newHubItem(ctx, model.ProjectID, h, diags) })
 		},
 	}
+}
+
+// listHubs checks the project first, because Litmus lists the default hub even for projects
+// that do not exist.
+func listHubs(ctx context.Context, client *litmus.Client, projectID string) ([]litmus.Hub, error) {
+	if _, err := client.GetProjectRole(ctx, projectID); err != nil {
+		return nil, err
+	}
+	return client.ListHubs(ctx, projectID, litmus.ListHubsRequest{})
 }
 
 func newHubItem(ctx context.Context, projectID types.String, h litmus.Hub, diags *diag.Diagnostics) hubItem {

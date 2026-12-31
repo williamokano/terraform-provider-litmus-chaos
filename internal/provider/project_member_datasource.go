@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/datasourcevalidator"
@@ -30,13 +31,12 @@ type projectMembersModel struct {
 }
 
 func projectMemberAttributes() map[string]schema.Attribute {
-	const creator = " Null for the user who created the project, because Litmus does not keep it."
 	return map[string]schema.Attribute{
 		"project_id": computedString("ID of the project."),
 		"user_id":    computedString("ID of the user."),
 		"username":   computedString("Username."),
-		"name":       computedString("Display name. Null when the user had none when they were invited." + creator),
-		"email":      computedString("Email. Null when the user had none when they were invited." + creator),
+		"name":       computedString("Display name when the user joined or was invited. Null when they had none."),
+		"email":      computedString("Email when the user joined or was invited. Null when they had none."),
 		"role":       computedString("Role in the project: `Owner`, `Executor` or `Viewer`."),
 		"invitation": computedString("`Accepted` for members and `Pending` for invited users."),
 	}
@@ -106,16 +106,19 @@ func NewProjectMembersDataSource() datasource.DataSource {
 }
 
 // listMembers takes them from the project, which knows the username of the user who created
-// it. Litmus leaves it out of the members.
+// it. In the members, Litmus has the display name of that user in place of the username.
 func listMembers(ctx context.Context, client *litmus.Client, projectID string) ([]litmus.Member, error) {
 	project, err := client.GetProject(ctx, projectID)
 	if err != nil {
 		return nil, err
 	}
 	for i := range project.Members {
-		if member := &project.Members[i]; member.Username == "" && member.UserID == project.CreatedBy.UserID {
-			member.Username = project.CreatedBy.Username
+		member, creator := &project.Members[i], project.CreatedBy
+		if member.UserID != creator.UserID || creator.Username == "" || member.Username == creator.Username {
+			continue
 		}
+		member.Name = cmp.Or(member.Name, member.Username)
+		member.Username = creator.Username
 	}
 	return project.Members, nil
 }

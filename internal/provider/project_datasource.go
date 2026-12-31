@@ -1,7 +1,10 @@
 package provider
 
 import (
+	"cmp"
 	"context"
+	"errors"
+	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/datasourcevalidator"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -41,7 +44,7 @@ func projectKey(p litmus.Project) (name, id string) { return p.Name, p.ID }
 func NewProjectDataSource() datasource.DataSource {
 	attributes := projectAttributes()
 	attributes["id"] = lookupString("ID of the project. Either this or `name` is needed.")
-	attributes["name"] = lookupString("Name of the project. It only finds the projects that the account is a member of, even for admins.")
+	attributes["name"] = lookupString("Name of the project. It only finds the projects that the account is a member of, even for admins. Projects with a deactivated owner are only found by ID.")
 	return &dataSource[projectItem]{
 		name:       "project",
 		schema:     schema.Schema{Description: "Looks up a project by ID or name.", Attributes: attributes},
@@ -74,7 +77,8 @@ func NewProjectsDataSource() datasource.DataSource {
 	return &dataSource[projectsModel]{
 		name: "projects",
 		schema: schema.Schema{
-			Description: "Lists the projects that the account is a member of, even for admins, and that match every filter.",
+			Description: "Lists the projects that the account is a member of, even for admins, and that match every filter. " +
+				"Litmus leaves out projects with a deactivated owner.",
 			Attributes: map[string]schema.Attribute{
 				"name_regex":    filterRegex("name"),
 				"tags":          filterTags(),
@@ -95,15 +99,61 @@ func NewProjectsDataSource() datasource.DataSource {
 	}
 }
 
+// listProjects returns every project that the account can list. An incomplete list is an
+// error, because it would look like the missing projects were deleted.
 func listProjects(ctx context.Context, client *litmus.Client, request litmus.ListProjectsRequest) ([]litmus.Project, error) {
-	return allPages(func(page litmus.Pagination) ([]litmus.Project, int, error) {
-		request.Pagination, request.SortBy, request.Ascending = &page, litmus.ProjectSortByName, true
+	// Projects that are created or deleted meanwhile move the others between pages.
+	for range 3 {
+		projects, complete, err := listProjectPages(ctx, client, request)
+		if err != nil {
+			return nil, err
+		}
+		if !complete {
+			continue
+		}
+		if len(projects) == 0 {
+			// Litmus also says that there are none when its database fails. Asking for a
+			// project that cannot exist tells whether the database answers.
+			if _, err := client.GetProjectRole(ctx, "none"); !errors.Is(err, litmus.ErrNotFound) {
+				return nil, fmt.Errorf("the list is empty, but Litmus may have failed to read it: %w", cmp.Or(err, errors.New("unexpected answer")))
+			}
+		}
+		return projects, nil
+	}
+	return nil, errors.New("the list was incomplete three times, because Litmus failed to read a part of it or the projects kept changing: try again")
+}
+
+// listProjectPages reads every page, and reports whether they fit together.
+func listProjectPages(ctx context.Context, client *litmus.Client, request litmus.ListProjectsRequest) ([]litmus.Project, bool, error) {
+	var projects []litmus.Project
+	seen := map[string]bool{}
+	total := 0
+	request.SortBy, request.Ascending = litmus.ProjectSortByName, true
+	for page := 0; ; page++ {
+		request.Pagination = &litmus.Pagination{Page: page, Limit: 50} // the most that Litmus accepts
 		list, err := client.ListProjects(ctx, request)
 		if err != nil {
-			return nil, 0, err
+			return nil, false, err
 		}
-		return list.Projects, list.Total, nil
-	})
+		for _, project := range list.Projects {
+			if seen[project.ID] {
+				return nil, false, nil
+			}
+			seen[project.ID] = true
+		}
+		projects = append(projects, list.Projects...)
+		if page == 0 {
+			total = list.Total
+		}
+		switch {
+		case list.Total != total:
+			return nil, false, nil
+		case len(projects) == total:
+			return projects, true, nil
+		case len(list.Projects) == 0:
+			return nil, false, nil
+		}
+	}
 }
 
 func newProjectItem(ctx context.Context, p litmus.Project, diags *diag.Diagnostics) projectItem {

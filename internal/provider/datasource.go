@@ -97,14 +97,14 @@ func filterRegex(what string) schema.StringAttribute {
 		Description: "Only the ones whose " + what + " matches this regular expression. It is case-sensitive unless it starts with `(?i)`, and " +
 			"matches any part unless it has `^` and `$`.",
 		Optional:   true,
-		Validators: []validator.String{regexValidator{}},
+		Validators: []validator.String{stringvalidator.LengthAtLeast(1), regexValidator{}},
 	}
 }
 
 func filterTags() schema.SetAttribute {
 	return schema.SetAttribute{
 		Description: "Only the ones that have all of these tags.", ElementType: types.StringType, Optional: true,
-		Validators: []validator.Set{setvalidator.NoNullValues()},
+		Validators: []validator.Set{setvalidator.NoNullValues(), setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 	}
 }
 
@@ -193,25 +193,9 @@ func selectOne[T any](what string, items []T, key func(T) (name, id string), mat
 	default:
 		slices.Sort(ids)
 		diags.AddError("Several Litmus Chaos "+what+"s found",
-			fmt.Sprintf("%d of them have that name. Use one of these IDs instead: %s.", len(ids), strings.Join(ids, ", ")))
+			fmt.Sprintf("%d match the configuration, and it has to be one. Look it up by one of these IDs instead: %s.", len(ids), strings.Join(ids, ", ")))
 	}
 	return found, false
-}
-
-// allPages calls list with every page until it has the total number of items.
-func allPages[T any](list func(page litmus.Pagination) (items []T, total int, err error)) ([]T, error) {
-	const limit = 50 // the most that Litmus accepts for projects
-	var all []T
-	for page := 0; ; page++ {
-		items, total, err := list(litmus.Pagination{Page: page, Limit: limit})
-		if err != nil {
-			return nil, err
-		}
-		all = append(all, items...)
-		if len(items) == 0 || len(all) >= total {
-			return all, nil
-		}
-	}
 }
 
 // addReadError explains why something of a project could not be read.

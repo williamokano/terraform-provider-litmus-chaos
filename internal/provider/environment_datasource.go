@@ -2,6 +2,8 @@ package provider
 
 import (
 	"context"
+	"fmt"
+	"math"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/datasourcevalidator"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -96,16 +98,16 @@ func NewEnvironmentsDataSource() datasource.DataSource {
 	}
 }
 
+// listEnvironments asks for all of them at once, because Litmus only returns 15 otherwise.
 func listEnvironments(ctx context.Context, client *litmus.Client, projectID string) ([]litmus.Environment, error) {
-	return allPages(func(page litmus.Pagination) ([]litmus.Environment, int, error) {
-		list, err := client.ListEnvironments(ctx, projectID, litmus.ListEnvironmentsRequest{
-			Pagination: &page, Sort: &litmus.EnvironmentSort{Field: litmus.EnvironmentSortByTime, Ascending: true},
-		})
-		if err != nil {
-			return nil, 0, err
-		}
-		return list.Environments, list.Total, nil
-	})
+	list, err := client.ListEnvironments(ctx, projectID, litmus.ListEnvironmentsRequest{Pagination: &litmus.Pagination{Limit: math.MaxInt32}})
+	if err != nil {
+		return nil, err
+	}
+	if len(list.Environments) != list.Total {
+		return nil, fmt.Errorf("only got %d of %d environments", len(list.Environments), list.Total)
+	}
+	return list.Environments, nil
 }
 
 func newEnvironmentItem(ctx context.Context, projectID types.String, e litmus.Environment, diags *diag.Diagnostics) environmentItem {

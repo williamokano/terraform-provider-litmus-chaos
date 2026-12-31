@@ -1,12 +1,14 @@
 package provider
 
 import (
+	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -212,6 +214,7 @@ data "litmus-chaos_project_members" "owners" {
 			fails("project", `name = "no-such-project"`, "not found"),
 			fails("project", `id = "00000000-0000-0000-0000-000000000000"`, "There is no project"),
 			fails("projects", `name_regex = "("`, "Invalid regular expression"),
+			fails("projects", `name_regex = ""`, "at least 1"),
 			fails("environment", inProject+`name = "two"`, `(?s)Several.*`+name+`1,\s+`+name+`2`),
 			fails("environment", inProject+`id = "x"`, "not found"),
 			fails("environments", `project_id = "00000000-0000-0000-0000-000000000000"`, "There is no project"),
@@ -220,6 +223,9 @@ data "litmus-chaos_project_members" "owners" {
 			fails("project_member", inProject+`username = "nobody"`, "not found"),
 			fails("project_members", `project_id = "00000000-0000-0000-0000-000000000000"`, "There is no project"),
 			fails("hub", inProject+`name = "x"`, "not found"),
+			fails("hub", `project_id = "00000000-0000-0000-0000-000000000000"
+				name = "Litmus ChaosHub"`, "There is no project"),
+			fails("hubs", `project_id = "00000000-0000-0000-0000-000000000000"`, "There is no project"),
 			fails("probe", inProject+`name = "x"`, "not found"),
 			fails("users", ``, "(?i)unauthorized"),
 		},
@@ -277,37 +283,179 @@ data "litmus-chaos_user" "id" { id = data.litmus-chaos_users.all.users[1].id }
 	})
 }
 
-func TestAllPages(t *testing.T) {
-	for _, total := range []int{0, 1, 50, 51, 120} {
-		calls := 0
-		got, err := allPages(func(page litmus.Pagination) ([]int, int, error) {
-			calls++
-			var items []int
-			for i := page.Page * page.Limit; i < min(total, (page.Page+1)*page.Limit); i++ {
-				items = append(items, i)
+// fakeProjects serves pages of projects like Litmus. change can alter each answer, by
+// request number, and role is the answer to the check of the database.
+func fakeProjects(t *testing.T, total int, role answer, change func(request int, projects []string, total int) ([]string, int)) *litmus.Client {
+	t.Helper()
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/auth/list_projects" {
+			w.WriteHeader(cmp.Or(role.status, http.StatusOK))
+			_, _ = w.Write([]byte(role.body))
+			return
+		}
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		limit = min(max(limit, 15), 50)
+		projects := []string{}
+		for i := page * limit; i < min(total, (page+1)*limit); i++ {
+			projects = append(projects, fmt.Sprintf(`{"projectID":"%d","name":"p"}`, i))
+		}
+		all := total
+		if change != nil {
+			projects, all = change(requests, projects, total)
+		}
+		requests++
+		if all == 0 {
+			_, _ = w.Write([]byte(`{"message":"No projects found"}`))
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"data":{"projects":[%s],"totalNumberOfProjects":%d}}`, strings.Join(projects, ","), all)
+	}))
+	t.Cleanup(server.Close)
+	client, err := litmus.New(t.Context(), server.URL, litmus.Credentials{Token: "token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func TestListProjects(t *testing.T) {
+	missing := answer{status: http.StatusBadRequest, body: `{"error":"project does not exist","errorDescription":"This project does not exist"}`}
+	failed := func(when func(request int) bool) func(int, []string, int) ([]string, int) {
+		return func(request int, projects []string, total int) ([]string, int) {
+			if when(request) {
+				return nil, 0
 			}
-			return items, total, nil
+			return projects, total
+		}
+	}
+	for name, test := range map[string]struct {
+		total   int
+		role    answer
+		change  func(int, []string, int) ([]string, int)
+		wantErr bool
+	}{
+		"none":            {total: 0, role: missing},
+		"one":             {total: 1},
+		"a full page":     {total: 50},
+		"several pages":   {total: 120},
+		"database fails":  {total: 0, role: answer{status: http.StatusInternalServerError}, wantErr: true},
+		"later page once": {total: 80, change: failed(func(request int) bool { return request == 1 })},
+		"later page always": {total: 80, wantErr: true,
+			change: failed(func(request int) bool { return request%2 == 1 })},
+		"changed total": {total: 80, wantErr: true, change: func(request int, projects []string, total int) ([]string, int) {
+			return projects, total + request%2
+		}},
+		"empty page": {total: 80, wantErr: true, change: func(request int, projects []string, total int) ([]string, int) {
+			if request%2 == 1 {
+				return nil, total
+			}
+			return projects, total
+		}},
+		"repeated project": {total: 80, wantErr: true, change: func(request int, projects []string, total int) ([]string, int) {
+			if request%2 == 1 {
+				projects[0] = `{"projectID":"0","name":"p"}`
+			}
+			return projects, total
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			projects, err := listProjects(t.Context(), fakeProjects(t, test.total, test.role, test.change), litmus.ListProjectsRequest{})
+			if (err != nil) != test.wantErr || err == nil && len(projects) != test.total {
+				t.Errorf("got %d projects, %v", len(projects), err)
+			}
 		})
-		if err != nil || len(got) != total || calls > total/50+1 {
-			t.Errorf("total %d: %d items in %d calls, %v", total, len(got), calls, err)
+	}
+}
+
+func TestIncompleteEnvironments(t *testing.T) {
+	client := fakeLitmus(t, map[string]answer{"listEnvironments": {body: `{"data":{"listEnvironments":{"totalNoOfEnvironments":2,"environments":[{"environmentID":"1"}]}}}`}})
+	if _, err := listEnvironments(t.Context(), client, "project"); err == nil {
+		t.Error("no error")
+	}
+}
+
+// Every filter has to work alone: "one" matches all of them, and "two" none.
+func TestEachFilter(t *testing.T) {
+	client := fakeLitmus(t, map[string]answer{
+		"/auth/get_project_role/project": {body: `{"role":"Owner"}`},
+		"/auth/list_projects": {body: `{"data":{"totalNumberOfProjects":2,"projects":[
+			{"projectID":"1","name":"one","tags":["a","b"]},{"projectID":"2","name":"two","tags":["a"]}]}}`},
+		"listEnvironments": {body: `{"data":{"listEnvironments":{"totalNoOfEnvironments":2,"environments":[
+			{"environmentID":"1","name":"one","type":"PROD","tags":["a","b"]},{"environmentID":"2","name":"two","type":"NON_PROD","tags":["a"]}]}}}`},
+		"listInfras": {body: `{"data":{"listInfras":{"totalNoOfInfras":2,"infras":[
+			{"infraID":"1","name":"one","environmentID":"x","infraScope":"cluster","platformName":"AWS","isActive":true,"tags":["a","b"]},
+			{"infraID":"2","name":"two","environmentID":"y","infraScope":"namespace","platformName":"GCP","isActive":false,"tags":["a"]}]}}}`},
+		"/auth/get_project/project": {body: `{"data":{"projectID":"project","members":[
+			{"userID":"1","username":"one","role":"Owner","invitation":"Accepted"},{"userID":"2","username":"two","role":"Viewer","invitation":"Pending"}]}}`},
+		"listChaosHub": {body: `{"data":{"listChaosHub":[
+			{"id":"1","name":"one","tags":["a","b"],"isAvailable":true,"isDefault":true,"totalFaults":"0","totalExperiments":"0"},
+			{"id":"2","name":"two","tags":["a"],"isAvailable":false,"isDefault":false,"totalFaults":"0","totalExperiments":"0"}]}}`},
+		"listProbes": {body: `{"data":{"listProbes":[
+			{"name":"one","type":"httpProbe","tags":["a","b"]},{"name":"two","type":"cmdProbe","tags":["a"]}]}}`},
+		"/auth/users": {body: `[{"userID":"1","username":"one","role":"admin"},{"userID":"2","username":"two","role":"user","deactivatedAt":1}]`},
+	})
+	text, yes, project := types.StringValue, types.BoolValue(true), types.StringValue("project")
+	regex, tags := text("^one$"), types.SetValueMust(types.StringType, []attr.Value{text("b")})
+	check := func(name string, got []string) {
+		t.Helper()
+		if !reflect.DeepEqual(got, []string{"one"}) {
+			t.Errorf("%s: got %v", name, got)
 		}
 	}
-
-	// Something was deleted meanwhile, so the total is never reached.
-	got, err := allPages(func(page litmus.Pagination) ([]int, int, error) { return make([]int, max(0, 2-page.Page)), 10, nil })
-	if err != nil || len(got) != 3 {
-		t.Errorf("got %d items, %v", len(got), err)
+	for i, m := range []projectsModel{{NameRegex: regex}, {Tags: tags}} {
+		m.Tags = orNullTags(m.Tags)
+		got := readDataSource(t, NewProjectsDataSource(), client, m)
+		check(fmt.Sprint("projects ", i), namesOf(got.Projects, func(p projectItem) types.String { return p.Name }))
 	}
-
-	failure := errors.New("failure")
-	if got, err := allPages(func(page litmus.Pagination) ([]int, int, error) {
-		if page.Page == 1 {
-			return nil, 0, failure
-		}
-		return []int{1}, 2, nil
-	}); !errors.Is(err, failure) || got != nil {
-		t.Errorf("got %v, %v", got, err)
+	for i, m := range []environmentsModel{{NameRegex: regex}, {Type: text("PROD")}, {Tags: tags}} {
+		m.ProjectID, m.Tags = project, orNullTags(m.Tags)
+		got := readDataSource(t, NewEnvironmentsDataSource(), client, m)
+		check(fmt.Sprint("environments ", i), namesOf(got.Environments, func(e environmentItem) types.String { return e.Name }))
 	}
+	for i, m := range []infrastructuresModel{
+		{NameRegex: regex}, {EnvironmentID: text("x")}, {Scope: text("cluster")}, {PlatformName: text("AWS")}, {Active: yes}, {Tags: tags},
+	} {
+		m.ProjectID, m.Tags = project, orNullTags(m.Tags)
+		got := readDataSource(t, NewInfrastructuresDataSource(), client, m)
+		check(fmt.Sprint("infrastructures ", i), namesOf(got.Infrastructures, func(i infrastructureItem) types.String { return i.Name }))
+	}
+	for i, m := range []projectMembersModel{{Role: text("Owner")}, {Invitation: text("Accepted")}} {
+		m.ProjectID = project
+		got := readDataSource(t, NewProjectMembersDataSource(), client, m)
+		check(fmt.Sprint("members ", i), namesOf(got.Members, func(m projectMemberItem) types.String { return m.Username }))
+	}
+	for i, m := range []hubsModel{{NameRegex: regex}, {Tags: tags}, {Available: yes}, {Default: yes}} {
+		m.ProjectID, m.Tags = project, orNullTags(m.Tags)
+		got := readDataSource(t, NewHubsDataSource(), client, m)
+		check(fmt.Sprint("hubs ", i), namesOf(got.Hubs, func(h hubItem) types.String { return h.Name }))
+	}
+	for i, m := range []probesModel{{NameRegex: regex}, {Type: text("http")}, {Tags: tags}} {
+		m.ProjectID, m.Tags = project, orNullTags(m.Tags)
+		got := readDataSource(t, NewProbesDataSource(), client, m)
+		check(fmt.Sprint("probes ", i), namesOf(got.Probes, func(p probeItem) types.String { return p.Name }))
+	}
+	for i, m := range []usersModel{{UsernameRegex: regex}, {Role: text("admin")}, {Active: yes}} {
+		got := readDataSource(t, NewUsersDataSource(), client, m)
+		check(fmt.Sprint("users ", i), namesOf(got.Users, func(u userItem) types.String { return u.Username }))
+	}
+}
+
+// orNullTags gives the zero value, which has no element type, the type of the schema.
+func orNullTags(tags types.Set) types.Set {
+	if tags.IsNull() {
+		return types.SetNull(types.StringType)
+	}
+	return tags
+}
+
+func namesOf[M any](items []M, name func(M) types.String) []string {
+	names := []string{}
+	for _, item := range items {
+		names = append(names, name(item).ValueString())
+	}
+	return names
 }
 
 func TestFilters(t *testing.T) {
@@ -349,7 +497,7 @@ func TestSelectItems(t *testing.T) {
 	}
 }
 
-// Litmus does not tell the username of the member who created the project.
+// Litmus puts the display name of the user who created the project in place of the username.
 func TestMemberWhoCreatedTheProject(t *testing.T) {
 	client := fakeLitmus(t, map[string]answer{"/auth/get_project/project": {body: `{"data":{"projectID":"project",
 		"createdBy":{"userID":"1","username":"jane"},"members":[
@@ -363,6 +511,13 @@ func TestMemberWhoCreatedTheProject(t *testing.T) {
 	all := readDataSource(t, NewProjectMembersDataSource(), client, projectMembersModel{ProjectID: types.StringValue("project")})
 	if len(all.Members) != 2 || !all.Members[0].Username.IsNull() || all.Members[1].Username.ValueString() != "jane" {
 		t.Errorf("members = %+v", all.Members)
+	}
+	named := fakeLitmus(t, map[string]answer{"/auth/get_project/project": {body: `{"data":{"projectID":"project",
+		"createdBy":{"userID":"1","username":"jane"},"members":[
+		{"userID":"1","username":"Jane Doe","email":"jane@example.com","role":"Owner","invitation":"Accepted"}]}}`}})
+	one = readDataSource(t, NewProjectMemberDataSource(), named, projectMemberItem{ProjectID: types.StringValue("project"), Username: types.StringValue("jane")})
+	if one.Username.ValueString() != "jane" || one.Name.ValueString() != "Jane Doe" || one.Email.ValueString() != "jane@example.com" {
+		t.Errorf("member = %+v", one)
 	}
 	left := readDataSource(t, NewProjectMembersDataSource(), client,
 		projectMembersModel{ProjectID: types.StringValue("project"), Invitation: types.StringValue("Exited")})
@@ -381,6 +536,8 @@ func TestListFailures(t *testing.T) {
 	for _, d := range []datasource.DataSource{
 		NewProjectsDataSource(), NewEnvironmentsDataSource(), NewInfrastructuresDataSource(), NewProjectMembersDataSource(),
 		NewHubsDataSource(), NewProbesDataSource(), NewUsersDataSource(),
+		NewProjectDataSource(), NewEnvironmentDataSource(), NewInfrastructureDataSource(), NewProjectMemberDataSource(),
+		NewHubDataSource(), NewProbeDataSource(),
 	} {
 		var schema datasource.SchemaResponse
 		d.Schema(t.Context(), datasource.SchemaRequest{}, &schema)
@@ -396,8 +553,8 @@ func TestListFailures(t *testing.T) {
 		configureDataSource(t, d, client)
 		resp := datasource.ReadResponse{State: config}
 		d.Read(t.Context(), datasource.ReadRequest{Config: tfsdk.Config(config)}, &resp)
-		if !resp.Diagnostics.HasError() {
-			t.Errorf("%T reported no error", d)
+		if !strings.Contains(fmt.Sprint(resp.Diagnostics), "502") {
+			t.Errorf("%T: diagnostics = %v", d, resp.Diagnostics)
 		}
 	}
 }
