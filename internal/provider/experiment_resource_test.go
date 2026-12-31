@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -313,11 +315,16 @@ import {
 						t.Fatal(err)
 					}
 				},
-				Config:           config("weekly", "0 0 2 1 *", ""),
+				Config:           config("weekly", "0 0 2 1 *", "schedule_enabled = true"),
 				ConfigPlanChecks: action(plancheck.ResourceActionCreate),
-				Check:            remember,
+				Check:            resource.ComposeAggregateTestCheckFunc(remember, inCluster("weekly", "0 0 2 1 * suspend= ")),
 			},
-			{
+			{ // Pausing has to work without the probe too.
+				PreConfig: func() {
+					if err := client.DeleteProbe(t.Context(), projectID, "web"); err != nil {
+						t.Fatal(err)
+					}
+				},
 				Config: infrastructure,
 				Check: resource.ComposeAggregateTestCheckFunc(inCluster("weekly", "0 0 2 1 * suspend=true"), func(*terraform.State) error {
 					if _, err := client.GetExperiment(t.Context(), projectID, id); !errors.Is(err, litmus.ErrNotFound) {
@@ -476,7 +483,7 @@ func TestExperimentDelete(t *testing.T) {
 	exists := answer{body: `{"role":"Owner"}`}
 	gone := answer{http.StatusBadRequest, `{"error":"project does not exist"}`}
 	active, away := infrastructures(`{"infraID":"infra","isActive":true}`), infrastructures(`{"infraID":"infra"}`)
-	deleted, updated := answer{body: `{"data":{"deleteChaosExperiment":true}}`}, answer{body: `{"data":{"updateCronExperimentState":true}}`}
+	deleted, updated := answer{body: `{"data":{"deleteChaosExperiment":true}}`}, answer{body: `{"data":{"updateChaosExperiment":{"experimentID":"id"}}}`}
 	broken := answer{status: http.StatusBadGateway}
 	enabled, disabled := types.BoolValue(true), types.BoolValue(false)
 	const mustNotDelete = "must not be deleted"
@@ -491,6 +498,7 @@ func TestExperimentDelete(t *testing.T) {
 		"not paused":        {enabled, running, exists, active, agentAnswers, broken, fails(mustNotDelete), "502", ""},
 		"started by others": {disabled, running, exists, away, agentSilent, updated, fails(mustNotDelete), "did not connect", ""},
 		"unconfirmed":       {types.BoolNull(), paused, exists, away, agentSilent, updated, fails(mustNotDelete), "did not connect", ""},
+		"not refreshed":     {enabled, paused, exists, away, agentSilent, updated, fails(mustNotDelete), "did not connect", ""},
 		"paused":            {disabled, paused, exists, broken, agentSilent, broken, deleted, "", ""},
 		"no infrastructure": {enabled, running, exists, infrastructures(""), agentSilent, updated, deleted, "", "may still be running"},
 		"already gone":      {enabled, fails("no matching experiments"), exists, active, agentAnswers, updated, fails("already deleted"), "", ""},
@@ -502,11 +510,12 @@ func TestExperimentDelete(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := &experimentResource{client: fakeLitmus(t, map[string]answer{
 				"getExperiment": test.get, "/auth/get_project_role/project": test.role, "listInfras": test.list, "agent": test.agent,
-				"updateCronExperimentState": test.update, "deleteChaosExperiment": test.remove,
+				"updateChaosExperiment": test.update, "deleteChaosExperiment": test.remove,
 			})}
 			state := scheduledExperiment(true)
 			state.ScheduleEnabled = test.state
 			var resp fwresource.DeleteResponse
+			newPrivate(&resp.Private)
 			r.Delete(t.Context(), fwresource.DeleteRequest{State: stateOf(t, r, state)}, &resp)
 			got := fmt.Sprint(resp.Diagnostics)
 			if resp.Diagnostics.HasError() != (test.wantErr != "") || (resp.Diagnostics.WarningsCount() > 0) != (test.wantWarning != "") ||
@@ -514,5 +523,92 @@ func TestExperimentDelete(t *testing.T) {
 				t.Errorf("diagnostics = %v", got)
 			}
 		})
+	}
+}
+
+// newPrivate creates a private state, whose type cannot be imported.
+func newPrivate[T any](private **T) { *private = new(T) }
+
+// If pausing fails after Litmus has saved it, trying to delete again has to repeat it.
+func TestExperimentDeleteAgain(t *testing.T) {
+	shortAgentTimeout(t)
+	cron := workflowYAML("a", "b", "0 0 * * *", "web")
+	answers := map[string]answer{
+		"getExperiment":         experimentAnswer(t, saved(t, cron, false)),
+		"listInfras":            {body: `{"data":{"listInfras":{"totalNoOfInfras":1,"infras":[{"infraID":"infra","isActive":true}]}}}`},
+		"agent":                 agentAnswers,
+		"updateChaosExperiment": {status: http.StatusBadGateway},
+	}
+	r := &experimentResource{client: fakeLitmus(t, answers)}
+	state := stateOf(t, r, scheduledExperiment(true))
+	var first fwresource.DeleteResponse
+	newPrivate(&first.Private)
+	if r.Delete(t.Context(), fwresource.DeleteRequest{State: state}, &first); !first.Diagnostics.HasError() {
+		t.Fatal("the first delete worked")
+	}
+
+	paused := map[string]answer{
+		"getExperiment": experimentAnswer(t, saved(t, cron, true)), "listInfras": answers["listInfras"], "agent": agentSilent,
+		"deleteChaosExperiment": {body: `{"data":{"deleteChaosExperiment":true}}`},
+	}
+	r = &experimentResource{client: fakeLitmus(t, paused)}
+	read := fwresource.ReadResponse{State: state, Private: first.Private}
+	r.Read(t.Context(), fwresource.ReadRequest{State: state, Private: first.Private}, &read)
+	var enabled types.Bool
+	read.Diagnostics.Append(read.State.GetAttribute(t.Context(), path.Root("schedule_enabled"), &enabled)...)
+	if read.Diagnostics.HasError() || !enabled.IsNull() {
+		t.Fatalf("schedule_enabled = %v, diagnostics = %v", enabled, read.Diagnostics)
+	}
+	second := fwresource.DeleteResponse{Private: read.Private}
+	r.Delete(t.Context(), fwresource.DeleteRequest{State: read.State, Private: read.Private}, &second)
+	if got := fmt.Sprint(second.Diagnostics); !second.Diagnostics.HasError() || !strings.Contains(got, "did not connect") {
+		t.Errorf("diagnostics = %v", got)
+	}
+}
+
+// A failed update may have paused the schedule only in Litmus.
+func TestExperimentUpdateFails(t *testing.T) {
+	r := &experimentResource{client: fakeLitmus(t, map[string]answer{
+		"listInfras":            {body: `{"data":{"listInfras":{"totalNoOfInfras":1,"infras":[{"infraID":"infra","infraNamespace":"b","isActive":true}]}}}`},
+		"listProbes":            {body: `{"data":{"listProbes":[{"name":"web"}]}}`},
+		"agent":                 agentAnswers,
+		"updateChaosExperiment": {status: http.StatusBadGateway},
+	})}
+	before, after := stateOf(t, r, scheduledExperiment(true)), stateOf(t, r, scheduledExperiment(false))
+	resp := fwresource.UpdateResponse{State: before}
+	newPrivate(&resp.Private)
+	r.Update(t.Context(), fwresource.UpdateRequest{State: before, Plan: tfsdk.Plan(after)}, &resp)
+	flag, _ := resp.Private.GetKey(t.Context(), scheduleUnconfirmed)
+	if got := fmt.Sprint(resp.Diagnostics); !strings.Contains(got, "502") || string(flag) != "true" {
+		t.Errorf("flag = %s, diagnostics = %v", flag, got)
+	}
+}
+
+func TestExperimentPlanWithUnknownManifest(t *testing.T) {
+	r := &experimentResource{}
+	for infrastructure, want := range map[string]int{"infra": 0, "other": 1} {
+		state, plan := scheduledExperiment(true), scheduledExperiment(true)
+		plan.Manifest, plan.InfrastructureID = types.StringUnknown(), types.StringValue(infrastructure)
+		planned := tfsdk.Plan(stateOf(t, r, plan))
+		resp := fwresource.ModifyPlanResponse{Plan: planned}
+		r.ModifyPlan(t.Context(), fwresource.ModifyPlanRequest{State: stateOf(t, r, state), Plan: planned}, &resp)
+		if resp.Diagnostics.HasError() || len(resp.RequiresReplace) != want {
+			t.Errorf("%s: replace = %v, diagnostics = %v", infrastructure, resp.RequiresReplace, resp.Diagnostics)
+		}
+	}
+}
+
+func TestExperimentIgnoredFieldsWarning(t *testing.T) {
+	plan := scheduledExperiment(false)
+	sent := plan.Manifest.ValueString()
+	plan.Manifest = types.StringValue(strings.Replace(sent, "  schedule:", "  concurrencyPolcy: Forbid\n  schedule:", 1))
+	r := &experimentResource{client: fakeLitmus(t, map[string]answer{
+		"getExperiment": experimentAnswer(t, saved(t, sent, true)), "agent": agentAnswers,
+		"updateCronExperimentState": {body: `{"data":{"updateCronExperimentState":true}}`},
+	})}
+	var diags diag.Diagnostics
+	r.finish(t.Context(), plan, false, fakePrivate{}, func(experimentResourceModel) diag.Diagnostics { return nil }, &diags)
+	if diags.HasError() || diags.WarningsCount() != 1 || !strings.Contains(fmt.Sprint(diags), "spec.concurrencyPolcy") {
+		t.Errorf("diagnostics = %v", diags)
 	}
 }

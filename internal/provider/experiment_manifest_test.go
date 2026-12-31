@@ -219,3 +219,13 @@ func TestIgnoredFields(t *testing.T) {
 		t.Errorf("got %v, want %v", got, want)
 	}
 }
+
+// Litmus adds the weight only to templates without labels.
+func TestReadManifestKeepsWeightWithLabels(t *testing.T) {
+	manifest := strings.Replace(workflowYAML("a", "b", "", "web"), "- name: fault\n      inputs",
+		"- name: fault\n      metadata: {labels: {weight: \"10\", team: a}}\n      inputs", 1)
+	got, _, err := readManifest(manifest)
+	if err != nil || !strings.Contains(got, `"weight": "10"`) {
+		t.Errorf("got %s, %v", got, err)
+	}
+}

@@ -273,7 +273,7 @@ func (m experimentManifest) withoutAdditions() {
 	}
 	for _, template := range m.templates() {
 		if engine, _ := engineOf(template); engine != nil {
-			if labels := at[map[string]any](template, "metadata", "labels"); labels["weight"] == "10" {
+			if labels := at[map[string]any](template, "metadata", "labels"); len(labels) == 1 && labels["weight"] == "10" {
 				delete(labels, "weight")
 			}
 		}

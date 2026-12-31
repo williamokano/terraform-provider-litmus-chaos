@@ -281,6 +281,8 @@ func (r *experimentResource) Update(ctx context.Context, req resource.UpdateRequ
 		return
 	}
 
+	// This pauses the schedule, and can fail after Litmus has saved that.
+	resp.Diagnostics.Append(setFlag(ctx, resp.Private, scheduleUnconfirmed, !plan.Schedule.IsNull())...)
 	if err := r.client.UpdateExperiment(ctx, plan.ProjectID.ValueString(), plan.ID.ValueString(), spec); err != nil {
 		resp.Diagnostics.AddError("Error updating Litmus Chaos Experiment", "Could not update the experiment: "+err.Error())
 		return
@@ -298,10 +300,10 @@ func (r *experimentResource) Delete(ctx context.Context, req resource.DeleteRequ
 		return
 	}
 
-	if err := r.pauseForever(ctx, state, &resp.Diagnostics); err != nil {
+	if err := r.pauseForever(ctx, state, resp.Private, &resp.Diagnostics); err != nil {
 		resp.Diagnostics.AddError("Error deleting Litmus Chaos Experiment",
 			"The experiment was not deleted, because its schedule may keep running it in the cluster: "+err.Error()+
-				"\n\nTry again when the agent is connected. If the cluster does not exist anymore, or after deleting the CronWorkflow \""+
+				"\n\nTry again when that is solved. If the cluster does not exist anymore, or after deleting the CronWorkflow \""+
 				state.Name.ValueString()+"\" from it, delete the experiment in Litmus and run Terraform again.")
 		return
 	}
@@ -315,7 +317,7 @@ func (r *experimentResource) Delete(ctx context.Context, req resource.DeleteRequ
 
 // pauseForever makes sure that the schedule of an experiment does not run anymore, because
 // nothing can pause it after deleting the experiment.
-func (r *experimentResource) pauseForever(ctx context.Context, state experimentResourceModel, diags *diag.Diagnostics) error {
+func (r *experimentResource) pauseForever(ctx context.Context, state experimentResourceModel, private privateState, diags *diag.Diagnostics) error {
 	experiment, err := r.find(ctx, state)
 	if err != nil || experiment == nil || experiment.Schedule == "" {
 		return err
@@ -324,7 +326,7 @@ func (r *experimentResource) pauseForever(ctx context.Context, state experimentR
 	if err != nil {
 		return err
 	}
-	if !enabled && !state.ScheduleEnabled.IsNull() {
+	if !enabled && state.ScheduleEnabled.Equal(types.BoolValue(false)) {
 		return nil
 	}
 	projectID, infrastructureID := state.ProjectID.ValueString(), experiment.Infrastructure.ID
@@ -336,7 +338,25 @@ func (r *experimentResource) pauseForever(ctx context.Context, state experimentR
 	if _, err := r.waitForAgent(ctx, projectID, infrastructureID, true); err != nil {
 		return err
 	}
-	return r.setSchedule(ctx, state, false)
+
+	// Litmus saves the pause before it tells the agent, so trying again has to repeat it.
+	diags.Append(setFlag(ctx, private, scheduleUnconfirmed, true)...)
+	manifest, err := parseManifest(experiment.Manifest)
+	if err != nil {
+		return err
+	}
+	at[map[string]any](manifest, "spec")["suspend"] = true
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		return err
+	}
+	// SetExperimentScheduleEnabled would fail if a probe of the experiment was deleted.
+	if err := r.client.UpdateExperiment(ctx, projectID, state.ID.ValueString(), litmus.ExperimentSpec{
+		InfrastructureID: infrastructureID, Description: experiment.Description, Tags: experiment.Tags, Manifest: string(raw),
+	}); err != nil {
+		return err
+	}
+	return r.askAgent(ctx, infrastructureID)
 }
 
 // ImportState takes the IDs of the project and the experiment, separated by a slash.
@@ -434,7 +454,8 @@ func (r *experimentResource) waitForAgent(ctx context.Context, projectID, id str
 		}
 		connected := infrastructure.IsActive
 		if connected && confirm {
-			if err := r.askAgent(ctx, id); errors.Is(err, litmus.ErrNotConnected) {
+			if err := r.askAgent(ctx, id); errors.Is(err, litmus.ErrNotConnected) ||
+				errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil { // only the question timed out
 				connected = false
 			} else if err != nil {
 				return nil, err
