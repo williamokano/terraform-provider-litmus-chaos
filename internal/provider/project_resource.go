@@ -220,13 +220,15 @@ func (r *projectResource) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 
-	err := r.client.RenameProject(ctx, plan.ID.ValueString(), plan.Name.ValueString())
-	if err != nil {
-		resp.Diagnostics.AddError(
-			"Error updating Litmus Chaos Project Name",
-			"Could not update Litmus Chaos project name with ID "+plan.ID.ValueString()+": "+err.Error(),
-		)
-		return
+	// Litmus refuses to rename a project to the name it has.
+	if !plan.Name.Equal(state.Name) {
+		if err := r.client.RenameProject(ctx, plan.ID.ValueString(), plan.Name.ValueString()); err != nil {
+			resp.Diagnostics.AddError(
+				"Error updating Litmus Chaos Project Name",
+				"Could not update Litmus Chaos project name with ID "+plan.ID.ValueString()+": "+err.Error(),
+			)
+			return
+		}
 	}
 
 	// They are either equal to the ones in the state, or unknown.

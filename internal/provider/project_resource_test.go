@@ -246,17 +246,23 @@ func TestRenameProjectFromOldState(t *testing.T) {
 		"last_updated": tftypes.NewValue(tftypes.String, "yesterday"),
 	}
 	tests := map[string]struct {
+		name        string
 		description any
 		wantError   bool
 	}{
-		"without description": {nil, false},
-		"the one in Litmus":   {"d", false},
-		"another one":         {"another", true},
+		"without description": {"new", nil, false},
+		"the one in Litmus":   {"new", "d", false},
+		"another one":         {"new", "another", true},
+		"same name":           {"old", "d", false},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
+			rename := answer{body: `{"message":"Successful"}`}
+			if test.name == "old" {
+				rename = answer{http.StatusBadRequest, `{"error":"project with name: old already exists"}`}
+			}
 			client := fakeLitmus(t, map[string]answer{
-				"/auth/update_project_name": {body: `{"message":"Successful"}`},
+				"/auth/update_project_name": rename,
 				"/auth/get_project/id":      {body: `{"data":{"projectID":"id","name":"old","description":"d","tags":["a","a"]}}`},
 			})
 			r := &projectResource{client: client}
@@ -272,7 +278,7 @@ func TestRenameProjectFromOldState(t *testing.T) {
 			}
 			proposed, config := maps.Clone(old), maps.Clone(old)
 			for _, values := range []map[string]tftypes.Value{proposed, config} {
-				values["name"] = tftypes.NewValue(tftypes.String, "new")
+				values["name"] = tftypes.NewValue(tftypes.String, test.name)
 				values["description"] = tftypes.NewValue(tftypes.String, test.description)
 			}
 			config["id"] = tftypes.NewValue(tftypes.String, nil)
@@ -300,7 +306,7 @@ func TestRenameProjectFromOldState(t *testing.T) {
 			if diags := resp.State.Get(t.Context(), &got); diags.HasError() {
 				t.Fatal(diags)
 			}
-			if !test.wantError && (got.Name.ValueString() != "new" || got.Description.ValueString() != "d" || len(got.Tags.Elements()) != 1) {
+			if !test.wantError && (got.Name.ValueString() != test.name || got.Description.ValueString() != "d" || len(got.Tags.Elements()) != 1) {
 				t.Errorf("state = %+v", got)
 			}
 		})
