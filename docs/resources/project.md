@@ -38,7 +38,6 @@ resource "litmus-chaos_project" "main_project" {
 ### Read-Only
 
 - `id` (String) ID of the project.
-- `last_updated` (String) When Terraform last created, updated or imported the project.
 
 ## Import
 

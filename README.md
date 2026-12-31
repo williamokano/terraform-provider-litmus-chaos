@@ -1,9 +1,9 @@
 # Terraform Provider for Litmus Chaos
 
-Manage [Litmus](https://litmuschaos.io) projects as code. Litmus is an open-source
-chaos engineering platform for Kubernetes; this provider talks to its control plane,
-so projects can be created, renamed, and imported alongside the rest of your
-infrastructure.
+Manage [Litmus](https://litmuschaos.io) as code. Litmus is an open-source chaos
+engineering platform for Kubernetes; this provider talks to its control plane, so
+projects, their members, infrastructures, probes and experiments can live alongside the
+rest of your infrastructure.
 
 Published on the [Terraform Registry](https://registry.terraform.io/providers/williamokano/litmus-chaos/latest).
 
@@ -41,6 +41,9 @@ Litmus 3.
 A project deleted outside Terraform is created again. One that the account can no longer
 access stays in the state, with an error.
 
+Version 1.0.0 removes the attribute `last_updated` of `litmus-chaos_project`, which only
+told when Terraform last changed it. Remove any reference to it before upgrading.
+
 Since version 0.3.0 there are no builds for 32-bit Windows on ARM, which Go no longer
 supports.
 
@@ -51,7 +54,7 @@ terraform {
   required_providers {
     litmus-chaos = {
       source  = "williamokano/litmus-chaos"
-      version = "~> 0.6"
+      version = "~> 1.0"
     }
   }
 }
