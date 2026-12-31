@@ -3,11 +3,13 @@ package provider
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/provider"
@@ -50,6 +52,7 @@ func testAccClient(t *testing.T) *litmus.Client {
 	t.Logf("testing against %s", host)
 	t.Setenv("LITMUS_CHAOS_HOST", host)
 	t.Setenv("LITMUS_CHAOS_TOKEN", "")
+	t.Setenv("LITMUS_CHAOS_GRAPHQL_PATH", "")
 	t.Setenv("LITMUS_CHAOS_USERNAME", credentials.Username)
 	t.Setenv("LITMUS_CHAOS_PASSWORD", credentials.Password)
 
@@ -111,13 +114,24 @@ func changeInitialPassword(t *testing.T, host string, credentials litmus.Credent
 	}
 }
 
-// fakeLitmus serves fixed answers by path, and fails the test on any other request.
+// fakeLitmus serves fixed answers, by GraphQL operation or by path, and fails the test on
+// any other request.
 func fakeLitmus(t *testing.T, answers map[string]answer) *litmus.Client {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		answer, ok := answers[r.URL.Path]
+		key := r.URL.Path
+		if key == "/api/query" {
+			var body struct{ Query string }
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			if match := regexp.MustCompile(`(\w+)\(projectID: `).FindStringSubmatch(body.Query); match != nil {
+				key = match[1]
+			}
+		}
+		answer, ok := answers[key]
 		if !ok {
-			t.Errorf("unexpected request to %s", r.URL.Path)
+			t.Errorf("unexpected request: %s", key)
 		}
 		w.WriteHeader(cmp.Or(answer.status, http.StatusOK))
 		_, _ = w.Write([]byte(answer.body))
@@ -187,23 +201,7 @@ func TestConfigure(t *testing.T) {
 			for _, key := range []string{"HOST", "TOKEN", "USERNAME", "PASSWORD"} {
 				t.Setenv("LITMUS_CHAOS_"+key, test.env[key])
 			}
-			p := New("test")()
-			var schema provider.SchemaResponse
-			p.Schema(t.Context(), provider.SchemaRequest{}, &schema)
-			values := map[string]tftypes.Value{}
-			for _, key := range []string{"host", "token", "username", "password"} {
-				values[key] = tftypes.NewValue(tftypes.String, nil)
-				if value, ok := test.config[key]; ok {
-					values[key] = tftypes.NewValue(tftypes.String, value)
-				}
-			}
-			config := tfsdk.Config{
-				Schema: schema.Schema,
-				Raw:    tftypes.NewValue(schema.Schema.Type().TerraformType(t.Context()), values),
-			}
-
-			var resp provider.ConfigureResponse
-			p.Configure(t.Context(), provider.ConfigureRequest{Config: config}, &resp)
+			resp := configure(t, test.config)
 			if got := resp.Diagnostics.ErrorsCount(); got != test.wantErrors {
 				t.Fatalf("errors = %v", resp.Diagnostics)
 			}
@@ -222,4 +220,49 @@ func TestConfigure(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGraphQLPath(t *testing.T) {
+	for path, want := range map[string]string{"": "/api/query", "custom/query": "/custom/query"} {
+		var got string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			got = r.URL.Path
+			_, _ = w.Write([]byte(`{"data":{"getServerVersion":{"value":"3.33.0"}}}`))
+		}))
+		t.Setenv("LITMUS_CHAOS_HOST", server.URL)
+		t.Setenv("LITMUS_CHAOS_TOKEN", "token")
+		t.Setenv("LITMUS_CHAOS_GRAPHQL_PATH", path)
+		client, ok := configure(t, nil).ResourceData.(*litmus.Client)
+		if !ok {
+			t.Fatal("the provider was not configured")
+		}
+		if _, err := client.ServerVersion(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		server.Close()
+		if got != want {
+			t.Errorf("LITMUS_CHAOS_GRAPHQL_PATH=%q called %s", path, got)
+		}
+	}
+}
+
+// configure runs Configure with these arguments and leaves the others out.
+func configure(t *testing.T, arguments map[string]string) provider.ConfigureResponse {
+	t.Helper()
+	p := New("test")()
+	var schema provider.SchemaResponse
+	p.Schema(t.Context(), provider.SchemaRequest{}, &schema)
+	values := map[string]tftypes.Value{}
+	for key := range schema.Schema.Attributes {
+		values[key] = tftypes.NewValue(tftypes.String, nil)
+		if value, ok := arguments[key]; ok {
+			values[key] = tftypes.NewValue(tftypes.String, value)
+		}
+	}
+	var resp provider.ConfigureResponse
+	p.Configure(t.Context(), provider.ConfigureRequest{Config: tfsdk.Config{
+		Schema: schema.Schema,
+		Raw:    tftypes.NewValue(schema.Schema.Type().TerraformType(t.Context()), values),
+	}}, &resp)
+	return resp
 }
