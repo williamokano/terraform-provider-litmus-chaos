@@ -4,15 +4,18 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
 	"regexp"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -171,6 +174,19 @@ resource "terraform_data" "test" {
 				ExpectError: regexp.MustCompile("cannot change the description"),
 			},
 			{
+				// Terraform only knows while applying that they did not change.
+				Config: config(name+"-renamed", `
+  description = "Described"
+  tags        = ["a", terraform_data.test.output]`) + `
+resource "terraform_data" "test" {
+  input            = "b"
+  triggers_replace = "new"
+}
+`,
+				SkipFunc: func() (bool, error) { return !hasTerraformData(t), nil },
+				Check:    inLitmus,
+			},
+			{
 				// Leaving them out accepts the ones in Litmus.
 				Config: config(name+"-renamed", ""),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
@@ -219,31 +235,75 @@ func TestAccProjectUpgrade(t *testing.T) {
 	})
 }
 
-// With -refresh=false, the state of v0.3.0 gets to the update without them.
-func TestRenameProjectWithoutDetails(t *testing.T) {
-	r := &projectResource{client: fakeLitmus(t, map[string]answer{
-		"/auth/update_project_name": {body: `{"message":"Successful"}`},
-		"/auth/get_project/id":      {body: `{"data":{"projectID":"id","name":"new","description":"d","tags":["a","a"]}}`},
-	})}
-	var schema fwresource.SchemaResponse
-	r.Schema(t.Context(), fwresource.SchemaRequest{}, &schema)
-	empty := tftypes.NewValue(schema.Schema.Type().TerraformType(t.Context()), nil)
-	state := tfsdk.State{Schema: schema.Schema, Raw: empty}
-	plan := tfsdk.Plan{Schema: schema.Schema, Raw: empty}
-	diags := state.Set(t.Context(), projectResourceModel{
-		ID: types.StringValue("id"), Name: types.StringValue("old"), Tags: types.SetNull(types.StringType),
-	})
-	diags.Append(plan.Set(t.Context(), projectResourceModel{
-		ID: types.StringValue("id"), Name: types.StringValue("new"),
-		Description: types.StringUnknown(), Tags: types.SetUnknown(types.StringType),
-	})...)
-	resp := fwresource.UpdateResponse{State: state}
-	r.Update(t.Context(), fwresource.UpdateRequest{Plan: plan, State: state}, &resp)
-	var got projectResourceModel
-	diags.Append(resp.Diagnostics...)
-	diags.Append(resp.State.Get(t.Context(), &got)...)
-	if diags.HasError() || got.Name.ValueString() != "new" || got.Description.ValueString() != "d" || len(got.Tags.Elements()) != 1 {
-		t.Errorf("state = %+v, %v", got, diags)
+// With -refresh=false, the state of v0.3.0 gets to the plan and the update without them.
+func TestRenameProjectFromOldState(t *testing.T) {
+	stringSet := tftypes.Set{ElementType: tftypes.String}
+	old := map[string]tftypes.Value{
+		"id":           tftypes.NewValue(tftypes.String, "id"),
+		"name":         tftypes.NewValue(tftypes.String, "old"),
+		"description":  tftypes.NewValue(tftypes.String, nil),
+		"tags":         tftypes.NewValue(stringSet, nil),
+		"last_updated": tftypes.NewValue(tftypes.String, "yesterday"),
+	}
+	tests := map[string]struct {
+		description any
+		wantError   bool
+	}{
+		"without description": {nil, false},
+		"the one in Litmus":   {"d", false},
+		"another one":         {"another", true},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			client := fakeLitmus(t, map[string]answer{
+				"/auth/update_project_name": {body: `{"message":"Successful"}`},
+				"/auth/get_project/id":      {body: `{"data":{"projectID":"id","name":"old","description":"d","tags":["a","a"]}}`},
+			})
+			r := &projectResource{client: client}
+			var schema fwresource.SchemaResponse
+			r.Schema(t.Context(), fwresource.SchemaRequest{}, &schema)
+			objectType := schema.Schema.Type().TerraformType(t.Context())
+			dynamic := func(values map[string]tftypes.Value) *tfprotov6.DynamicValue {
+				value, err := tfprotov6.NewDynamicValue(objectType, tftypes.NewValue(objectType, values))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return &value
+			}
+			proposed, config := maps.Clone(old), maps.Clone(old)
+			for _, values := range []map[string]tftypes.Value{proposed, config} {
+				values["name"] = tftypes.NewValue(tftypes.String, "new")
+				values["description"] = tftypes.NewValue(tftypes.String, test.description)
+			}
+			config["id"] = tftypes.NewValue(tftypes.String, nil)
+			config["last_updated"] = tftypes.NewValue(tftypes.String, nil)
+
+			// The plan that Terraform would get.
+			planned, err := providerserver.NewProtocol6(New("test")())().PlanResourceChange(t.Context(), &tfprotov6.PlanResourceChangeRequest{
+				TypeName: "litmus-chaos_project", PriorState: dynamic(old), ProposedNewState: dynamic(proposed), Config: dynamic(config),
+			})
+			if err != nil || len(planned.Diagnostics) > 0 {
+				t.Fatal(err, planned.Diagnostics)
+			}
+			raw, err := planned.PlannedState.Unmarshal(objectType)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			state := tfsdk.State{Schema: schema.Schema, Raw: tftypes.NewValue(objectType, old)}
+			resp := fwresource.UpdateResponse{State: state}
+			r.Update(t.Context(), fwresource.UpdateRequest{Plan: tfsdk.Plan{Schema: schema.Schema, Raw: raw}, State: state}, &resp)
+			if resp.Diagnostics.HasError() != test.wantError {
+				t.Fatalf("diagnostics = %v", resp.Diagnostics)
+			}
+			var got projectResourceModel
+			if diags := resp.State.Get(t.Context(), &got); diags.HasError() {
+				t.Fatal(diags)
+			}
+			if !test.wantError && (got.Name.ValueString() != "new" || got.Description.ValueString() != "d" || len(got.Tags.Elements()) != 1) {
+				t.Errorf("state = %+v", got)
+			}
+		})
 	}
 }
 

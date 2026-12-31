@@ -80,7 +80,7 @@ func (r *projectResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 					"Without it, Terraform accepts the one the project has.",
 				Optional:      true,
 				Computed:      true,
-				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
 			},
 			"tags": schema.SetAttribute{
 				Description: "Tags of the project. Litmus cannot change them later, so that is an error. " +
@@ -89,7 +89,7 @@ func (r *projectResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Optional:      true,
 				Computed:      true,
 				Validators:    []validator.Set{setvalidator.NoNullValues(), setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
-				PlanModifiers: []planmodifier.Set{setplanmodifier.UseStateForUnknown()},
+				PlanModifiers: []planmodifier.Set{setplanmodifier.UseNonNullStateForUnknown()},
 			},
 			"last_updated": schema.StringAttribute{
 				Description: "When Terraform last created, updated or imported the project.",
@@ -110,19 +110,26 @@ func (r *projectResource) ModifyPlan(ctx context.Context, req resource.ModifyPla
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	refuseFixedChanges(plan, state, &resp.Diagnostics)
+	refuseFixedChanges(ctx, plan, state, &resp.Diagnostics)
 }
 
-// refuseFixedChanges adds an error for each known value that differs from the one in the
-// state and that Litmus only accepts when it creates a project. Creating it again to change
-// them would delete everything in it.
-func refuseFixedChanges(plan, state projectResourceModel, diags *diag.Diagnostics) {
+// refuseFixedChanges adds an error for each value that differs from the one in the state and
+// that Litmus only accepts when it creates a project. Creating it again to change them would
+// delete everything in it. Update checks again what is not known yet while planning.
+func refuseFixedChanges(ctx context.Context, plan, state projectResourceModel, diags *diag.Diagnostics) {
 	refuse := func(name string, planned, current attr.Value) {
-		if planned.IsUnknown() || planned.Equal(current) {
+		value, err := planned.ToTerraformValue(ctx)
+		if err != nil {
+			diags.AddAttributeError(path.Root(name), "Invalid "+name, err.Error())
+			return
+		}
+		// The state of v0.3.0 has null instead of the values in Litmus.
+		if !value.IsFullyKnown() || current.IsNull() || planned.Equal(current) {
 			return
 		}
 		diags.AddAttributeError(path.Root(name), "Litmus cannot change the "+name+" of a project",
-			"It is "+current.String()+" since the project was created. Use that value, or leave \""+name+"\" out to accept it.")
+			"It is "+current.String()+" since the project was created. Use that value, or leave \""+name+"\" out to accept it. "+
+				"The only way to change it is to destroy the project, with everything in it, and create it again.")
 	}
 	refuse("description", plan.Description, state.Description)
 	refuse("tags", plan.Tags, state.Tags)
@@ -197,8 +204,18 @@ func (r *projectResource) Update(ctx context.Context, req resource.UpdateRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// Values that were unknown while planning are known now.
-	refuseFixedChanges(plan, state, &resp.Diagnostics)
+	if state.Description.IsNull() || state.Tags.IsNull() { // from v0.3.0, with -refresh=false
+		project, err := r.client.GetProject(ctx, state.ID.ValueString())
+		if err != nil {
+			resp.Diagnostics.AddError(
+				"Error updating Litmus Chaos Project Name",
+				"Could not read Litmus Chaos project with ID "+state.ID.ValueString()+": "+err.Error(),
+			)
+			return
+		}
+		resp.Diagnostics.Append(state.set(ctx, project)...)
+	}
+	refuseFixedChanges(ctx, plan, state, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -212,18 +229,8 @@ func (r *projectResource) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 
-	// They are unknown if the state is of a version of the provider without them.
-	if plan.Description.IsUnknown() || plan.Tags.IsUnknown() {
-		project, err := r.client.GetProject(ctx, plan.ID.ValueString())
-		if err != nil {
-			resp.Diagnostics.AddError(
-				"Error updating Litmus Chaos Project Name",
-				"The project was renamed, but it could not be read again: "+err.Error(),
-			)
-			return
-		}
-		resp.Diagnostics.Append(plan.set(ctx, project)...)
-	}
+	// They are either equal to the ones in the state, or unknown.
+	plan.Description, plan.Tags = state.Description, state.Tags
 	plan.LastUpdated = types.StringValue(time.Now().Format(time.RFC850))
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
