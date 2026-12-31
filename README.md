@@ -12,9 +12,10 @@ Published on the [Terraform Registry](https://registry.terraform.io/providers/wi
 | Type        | Name                   | What it does                                       |
 |-------------|------------------------|----------------------------------------------------|
 | Resource    | `litmus-chaos_project` | Create, rename, import, and delete projects        |
+| Resource    | `litmus-chaos_environment` | Create, change, import, and delete environments |
 | Data source | `litmus-chaos_user`    | Look up a user's ID, name, email, and role by username |
 
-Environments and chaos experiments are not supported yet.
+Chaos infrastructures and experiments are not supported yet.
 
 It is tested with Litmus 3.33.0. Versions 0.2.0 and older cannot manage projects on
 Litmus 3.
@@ -51,6 +52,12 @@ resource "litmus-chaos_project" "payments" {
   name = "Payments"
 }
 
+resource "litmus-chaos_environment" "staging" {
+  project_id = litmus-chaos_project.payments.id
+  name       = "staging"
+  type       = "NON_PROD"
+}
+
 data "litmus-chaos_user" "jane" {
   username = "jane.doe"
 }
@@ -80,6 +87,8 @@ The account must have changed its initial password, or Litmus refuses to create 
 | `token`    | `LITMUS_CHAOS_TOKEN`    | API token. Recommended                       |
 | `username` | `LITMUS_CHAOS_USERNAME` | Needed with `password` when there is no token |
 | `password` | `LITMUS_CHAOS_PASSWORD` | Needed with `username` when there is no token |
+
+Set `LITMUS_CHAOS_GRAPHQL_PATH` if the GraphQL API is not at `/api/query`.
 
 Keep credentials out of your `.tf` files and prefer a token over a username and password.
 

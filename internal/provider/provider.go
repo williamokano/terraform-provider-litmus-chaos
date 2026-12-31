@@ -2,9 +2,11 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"os"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
@@ -224,12 +226,17 @@ func (p *litmusChaosProvider) Configure(ctx context.Context, req provider.Config
 
 	tflog.Debug(ctx, "Creating Litmus Chaos client")
 
+	var options []litmus.Option
+	if graphQLPath := os.Getenv("LITMUS_CHAOS_GRAPHQL_PATH"); graphQLPath != "" {
+		options = append(options, litmus.WithGraphQLPath(graphQLPath))
+	}
+
 	// Create a new Litmus Chaos client using the configuration values
 	litmusClient, err := litmus.New(ctx, host, litmus.Credentials{
 		Username: username,
 		Password: password,
 		Token:    token,
-	})
+	}, options...)
 	if err != nil {
 		resp.Diagnostics.AddError(
 			"Unable to Create Litmus Chaos Client",
@@ -259,5 +266,22 @@ func (p *litmusChaosProvider) DataSources(_ context.Context) []func() datasource
 func (p *litmusChaosProvider) Resources(_ context.Context) []func() resource.Resource {
 	return []func() resource.Resource{
 		NewProjectResource,
+		NewEnvironmentResource,
 	}
+}
+
+// clientFrom returns the client that Configure shared with resources and data sources.
+// It is nil when the provider is not configured yet, as during validation.
+func clientFrom(providerData any, diags *diag.Diagnostics) *litmus.Client {
+	if providerData == nil {
+		return nil
+	}
+	client, ok := providerData.(*litmus.Client)
+	if !ok {
+		diags.AddError(
+			"Unexpected Provider Data",
+			fmt.Sprintf("Expected *litmus.Client, got: %T. Please report this issue to the provider developers.", providerData),
+		)
+	}
+	return client
 }

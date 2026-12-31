@@ -3,7 +3,6 @@ package provider
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -38,22 +37,7 @@ func NewProjectResource() resource.Resource {
 
 // Configure adds the provider configured client to the resource.
 func (r *projectResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
-	if req.ProviderData == nil {
-		return
-	}
-
-	client, ok := req.ProviderData.(*litmus.Client)
-
-	if !ok {
-		resp.Diagnostics.AddError(
-			"Unexpected Resource Configure Type",
-			fmt.Sprintf("Expected *litmus.Client, got: %T. Please report this issue to the provider developers.", req.ProviderData),
-		)
-
-		return
-	}
-
-	r.client = client
+	r.client = clientFrom(req.ProviderData, &resp.Diagnostics)
 }
 
 // Metadata returns the resource type name.
@@ -125,7 +109,7 @@ func (r *projectResource) Read(ctx context.Context, req resource.ReadRequest, re
 
 	project, err := r.client.GetProject(ctx, state.ID.ValueString())
 	if err != nil {
-		if r.isProjectGone(ctx, state.ID.ValueString()) {
+		if isProjectGone(ctx, r.client, state.ID.ValueString()) {
 			resp.State.RemoveResource(ctx)
 			return
 		}
@@ -176,7 +160,7 @@ func (r *projectResource) Delete(ctx context.Context, req resource.DeleteRequest
 
 	id := state.ID.ValueString()
 	if err := r.client.DeleteProject(ctx, id); err != nil {
-		if r.isProjectGone(ctx, id) {
+		if isProjectGone(ctx, r.client, id) {
 			return
 		}
 		resp.Diagnostics.AddError(
@@ -191,8 +175,8 @@ func (r *projectResource) Delete(ctx context.Context, req resource.DeleteRequest
 //
 // The role is the only thing that any user can ask about any project. Without a role the
 // project still exists, but the caller is not a member.
-func (r *projectResource) isProjectGone(ctx context.Context, id string) bool {
-	_, err := r.client.GetProjectRole(ctx, id)
+func isProjectGone(ctx context.Context, client *litmus.Client, id string) bool {
+	_, err := client.GetProjectRole(ctx, id)
 	return errors.Is(err, litmus.ErrNotFound)
 }
 
