@@ -1,8 +1,10 @@
 package provider
 
 import (
+	"cmp"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"regexp"
 	"strings"
@@ -23,6 +25,11 @@ func TestAccProjectMemberResource(t *testing.T) {
 	admin := testAccClient(t)
 	guest := testAccUserClient(t, admin)
 	guestUser, err := admin.FindUserByUsername(t.Context(), os.Getenv("LITMUS_CHAOS_USERNAME"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	testAccUserClient(t, admin)
+	otherUser, err := admin.FindUserByUsername(t.Context(), os.Getenv("LITMUS_CHAOS_USERNAME"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,6 +70,13 @@ resource "litmus-chaos_project_member" "test" {
 			return nil
 		}
 	}
+	again := fmt.Sprintf(`
+resource "litmus-chaos_project_member" "again" {
+  project_id = litmus-chaos_project.test.id
+  user_id    = %q
+  role       = "Owner"
+}
+`, guestUser.ID)
 	do := func(action func() error) func() {
 		return func() {
 			if err := action(); err != nil {
@@ -84,6 +98,16 @@ resource "litmus-chaos_project_member" "test" {
 					inLitmus(litmus.MemberRoleViewer, litmus.InvitationPending),
 					resource.TestCheckResourceAttr(address, "invitation", "Pending"),
 				),
+			},
+			{
+				// Does not take over the pending invitation.
+				Config:      config("Viewer") + again,
+				ExpectError: regexp.MustCompile("terraform import"),
+			},
+			{
+				Config:           config("Viewer"),
+				ConfigPlanChecks: action(plancheck.ResourceActionNoop),
+				Check:            inLitmus(litmus.MemberRoleViewer, litmus.InvitationPending),
 			},
 			{
 				Config:           config("Executor"),
@@ -124,13 +148,7 @@ resource "litmus-chaos_project_member" "test" {
 				Check:            inLitmus(litmus.MemberRoleViewer, litmus.InvitationAccepted),
 			},
 			{
-				Config: config("Viewer") + fmt.Sprintf(`
-resource "litmus-chaos_project_member" "again" {
-  project_id = litmus-chaos_project.test.id
-  user_id    = %q
-  role       = "Viewer"
-}
-`, guestUser.ID),
+				Config:      config("Viewer") + again,
 				ExpectError: regexp.MustCompile("terraform import"),
 			},
 			{
@@ -155,6 +173,29 @@ resource "litmus-chaos_project_member" "again" {
 				PreConfig:        do(func() error { return owner.DeleteProject(t.Context(), projectID) }),
 				Config:           config("Viewer"),
 				ConfigPlanChecks: action(plancheck.ResourceActionCreate),
+				Check:            inLitmus(litmus.MemberRoleViewer, litmus.InvitationPending),
+			},
+			{
+				// Another user replaces the first one.
+				Config:           strings.ReplaceAll(config("Viewer"), guestUser.ID, otherUser.ID),
+				ConfigPlanChecks: action(plancheck.ResourceActionReplace),
+				Check:            inLitmus("", ""),
+			},
+			{
+				Config:           config("Viewer"),
+				ConfigPlanChecks: action(plancheck.ResourceActionReplace),
+				Check:            inLitmus(litmus.MemberRoleViewer, litmus.InvitationPending),
+			},
+			{
+				// So does the same user in another project.
+				Config: strings.Replace(config("Viewer"), "litmus-chaos_project.test.id", "litmus-chaos_project.other.id", 1) +
+					fmt.Sprintf("resource \"litmus-chaos_project\" \"other\" {\n  name = \"%s-other\"\n}\n", project),
+				ConfigPlanChecks: action(plancheck.ResourceActionReplace),
+				Check:            inLitmus("", ""),
+			},
+			{
+				Config:           config("Viewer"),
+				ConfigPlanChecks: action(plancheck.ResourceActionReplace),
 				Check:            inLitmus(litmus.MemberRoleViewer, litmus.InvitationPending),
 			},
 			{
@@ -202,6 +243,9 @@ func TestProjectMemberFailures(t *testing.T) {
 
 			read := fwresource.ReadResponse{State: state}
 			r.Read(t.Context(), fwresource.ReadRequest{State: state}, &read)
+			if name == "not an owner" && !strings.Contains(fmt.Sprint(read.Diagnostics), "Only owners") {
+				t.Errorf("read: %v", read.Diagnostics)
+			}
 			if read.Diagnostics.HasError() != (test.want == fails) || read.State.Raw.IsNull() != (test.want == gone) {
 				t.Errorf("read: state = %v, %v", read.State.Raw, read.Diagnostics)
 			}
@@ -220,6 +264,69 @@ func TestProjectMemberFailures(t *testing.T) {
 			r.Delete(t.Context(), fwresource.DeleteRequest{State: state}, &deleted)
 			if deleted.Diagnostics.HasError() != (test.want != gone) {
 				t.Errorf("delete: %v", deleted.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestInviteMember(t *testing.T) {
+	list := func(role litmus.MemberRole, invitation litmus.InvitationState) answer {
+		return answer{body: fmt.Sprintf(`{"data":[{"userID":"user","role":%q,"invitation":%q}]}`, role, invitation)}
+	}
+	nobody := answer{body: `{"data":[]}`}
+	invited := list(litmus.MemberRoleViewer, litmus.InvitationPending)
+	lost := answer{status: http.StatusGatewayTimeout}
+	const none, saved, tainted = "none", "saved", "tainted"
+	tests := map[string]struct {
+		before, invite, after answer
+		want                  string
+	}{
+		"invited":                 {nobody, answer{body: `{"message":"ok"}`}, invited, saved},
+		"left before":             {list(litmus.MemberRoleOwner, litmus.InvitationExited), answer{body: `{"message":"ok"}`}, invited, saved},
+		"already pending":         {invited, answer{body: `{"message":"ok"}`}, invited, none},
+		"cannot check":            {lost, answer{body: `{"message":"ok"}`}, invited, none},
+		"refused":                 {nobody, answer{http.StatusBadRequest, `{"error":"user does not exist"}`}, nobody, none},
+		"lost, but invited":       {nobody, lost, invited, saved},
+		"lost, with another role": {nobody, lost, list(litmus.MemberRoleOwner, litmus.InvitationPending), tainted},
+		"lost, not there yet":     {nobody, lost, nobody, tainted},
+		"lost, cannot tell":       {nobody, lost, lost, tainted},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			invitations := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				var answer answer
+				switch {
+				case req.URL.Path == "/auth/send_invitation":
+					invitations++
+					answer = test.invite
+				case req.URL.Path == "/auth/get_project_role/project":
+					answer.body = `{"role":"Owner"}`
+				case invitations == 0:
+					answer = test.before
+				default:
+					answer = test.after
+				}
+				w.WriteHeader(cmp.Or(answer.status, http.StatusOK))
+				_, _ = w.Write([]byte(answer.body))
+			}))
+			defer server.Close()
+			client, err := litmus.New(t.Context(), server.URL, litmus.Credentials{Token: "token"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := &projectMemberResource{client: client}
+			state := projectMemberState(t, r)
+			plan := tfsdk.Plan(state)
+			state.RemoveResource(t.Context())
+			resp := fwresource.CreateResponse{State: state}
+			r.Create(t.Context(), fwresource.CreateRequest{Plan: plan}, &resp)
+
+			if resp.State.Raw.IsNull() != (test.want == none) || resp.Diagnostics.HasError() != (test.want != saved) {
+				t.Errorf("state = %v, %v", resp.State.Raw, resp.Diagnostics)
+			}
+			if name == "already pending" && invitations != 0 {
+				t.Error("took over the invitation")
 			}
 		})
 	}

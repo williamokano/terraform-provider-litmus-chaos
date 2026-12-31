@@ -3,12 +3,12 @@
 page_title: "litmus-chaos_project_member Resource - terraform-provider-litmus-chaos"
 subcategory: ""
 description: |-
-  Manages a member of a project. It invites the user, who joins after accepting in Litmus; Terraform does not wait for that. A user who declines, or leaves the project, is invited again by the next apply. Destroying it removes the member or withdraws the invitation. Only owners of a project can manage its members, and not themselves.
+  Manages a member of a project. It invites the user, who joins after accepting in Litmus; Terraform does not wait for that. A user who declines, or leaves the project, is invited again by the next apply. Destroying it removes the member or withdraws the invitation. Only owners of a project can manage its members, and not themselves. Replacing it for the same user does not work with create_before_destroy.
 ---
 
 # litmus-chaos_project_member (Resource)
 
-Manages a member of a project. It invites the user, who joins after accepting in Litmus; Terraform does not wait for that. A user who declines, or leaves the project, is invited again by the next apply. Destroying it removes the member or withdraws the invitation. Only owners of a project can manage its members, and not themselves.
+Manages a member of a project. It invites the user, who joins after accepting in Litmus; Terraform does not wait for that. A user who declines, or leaves the project, is invited again by the next apply. Destroying it removes the member or withdraws the invitation. Only owners of a project can manage its members, and not themselves. Replacing it for the same user does not work with `create_before_destroy`.
 
 ## Example Usage
 

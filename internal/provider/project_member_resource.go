@@ -3,7 +3,9 @@ package provider
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -51,7 +53,8 @@ func (r *projectMemberResource) Schema(_ context.Context, _ resource.SchemaReque
 		Description: "Manages a member of a project. It invites the user, who joins after accepting in Litmus; Terraform does " +
 			"not wait for that. A user who declines, or leaves the project, is invited again by the next apply. " +
 			"Destroying it removes the member or withdraws the invitation. " +
-			"Only owners of a project can manage its members, and not themselves.",
+			"Only owners of a project can manage its members, and not themselves. " +
+			"Replacing it for the same user does not work with `create_before_destroy`.",
 		Attributes: map[string]schema.Attribute{
 			"project_id": schema.StringAttribute{
 				Description:   "ID of the project. Changing it removes the member and invites them to the other project.",
@@ -88,19 +91,47 @@ func (r *projectMemberResource) Create(ctx context.Context, req resource.CreateR
 		return
 	}
 
-	// If there is a pending invitation, this only changes its role.
+	const summary = "Error creating Litmus Chaos Project Member"
 	projectID, userID := plan.ProjectID.ValueString(), plan.UserID.ValueString()
-	if err := r.client.InviteMember(ctx, projectID, userID, litmus.MemberRole(plan.Role.ValueString())); err != nil {
-		detail := "Could not invite the user: " + err.Error()
-		if strings.Contains(err.Error(), "already a member") {
-			detail += "\n\nTo manage them with Terraform, use `terraform import` with the ID \"" + projectID + "/" + userID + "\"."
-		}
-		resp.Diagnostics.AddError("Error creating Litmus Chaos Project Member", detail)
+	// Inviting again someone who did not accept yet succeeds, and would take over an
+	// invitation that something else manages.
+	member, err := r.find(ctx, plan)
+	if err != nil {
+		resp.Diagnostics.AddError(summary, "Could not check whether the user is already a member: "+explain(err))
 		return
+	}
+	if member != nil {
+		resp.Diagnostics.AddError(summary, "The user is already a member, or invited. "+
+			"To manage them with Terraform, use `terraform import` with the ID \""+projectID+"/"+userID+"\". "+
+			"Do not import the user that Terraform runs as, because owners cannot change or remove themselves.")
+		return
+	}
+
+	err = r.client.InviteMember(ctx, projectID, userID, litmus.MemberRole(plan.Role.ValueString()))
+	if err != nil {
+		apiErr, ok := errors.AsType[*litmus.APIError](err)
+		if refused := ok && apiErr.StatusCode >= 400 && apiErr.StatusCode < 500; refused {
+			resp.Diagnostics.AddError(summary, "Could not invite the user: "+explain(err))
+			return
+		}
+		// Litmus may have invited them even if the answer was lost. If that is not certain,
+		// the error makes Terraform mark the member as tainted, and the next apply cleans up.
+		if !r.isInvited(ctx, plan) {
+			resp.Diagnostics.AddError(summary, "It is not clear whether the user was invited: "+explain(err))
+		}
 	}
 
 	plan.Invitation = types.StringValue(string(litmus.InvitationPending))
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// isInvited reports whether the user certainly has the planned role. It also works when
+// Terraform was interrupted.
+func (r *projectMemberResource) isInvited(ctx context.Context, plan projectMemberResourceModel) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	member, err := r.find(ctx, plan)
+	return err == nil && member != nil && string(member.Role) == plan.Role.ValueString()
 }
 
 func (r *projectMemberResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -112,7 +143,7 @@ func (r *projectMemberResource) Read(ctx context.Context, req resource.ReadReque
 
 	member, err := r.find(ctx, state)
 	if err != nil {
-		resp.Diagnostics.AddError("Error reading Litmus Chaos Project Member", "Could not read the member: "+err.Error())
+		resp.Diagnostics.AddError("Error reading Litmus Chaos Project Member", "Could not read the member: "+explain(err))
 		return
 	}
 	if member == nil {
@@ -134,14 +165,14 @@ func (r *projectMemberResource) Update(ctx context.Context, req resource.UpdateR
 
 	err := r.client.UpdateMemberRole(ctx, plan.ProjectID.ValueString(), plan.UserID.ValueString(), litmus.MemberRole(plan.Role.ValueString()))
 	if err != nil {
-		resp.Diagnostics.AddError("Error updating Litmus Chaos Project Member", "Could not change the role: "+err.Error())
+		resp.Diagnostics.AddError("Error updating Litmus Chaos Project Member", "Could not change the role: "+explain(err))
 		return
 	}
 
 	// Litmus also reports success when the user is not a member.
 	member, err := r.find(ctx, plan)
 	if err != nil {
-		resp.Diagnostics.AddError("Error updating Litmus Chaos Project Member", "The role was accepted, but it could not be confirmed: "+err.Error())
+		resp.Diagnostics.AddError("Error updating Litmus Chaos Project Member", "The role was accepted, but it could not be confirmed: "+explain(err))
 		return
 	}
 	if member == nil {
@@ -161,10 +192,15 @@ func (r *projectMemberResource) Delete(ctx context.Context, req resource.DeleteR
 
 	if err := r.client.RemoveMember(ctx, state.ProjectID.ValueString(), state.UserID.ValueString()); err != nil {
 		// Litmus refuses to remove users who declined or left.
-		if member, findErr := r.find(ctx, state); findErr == nil && member == nil {
+		member, findErr := r.find(ctx, state)
+		if findErr == nil && member == nil {
 			return
 		}
-		resp.Diagnostics.AddError("Error deleting Litmus Chaos Project Member", "Could not remove the member: "+err.Error())
+		detail := "Could not remove the member: " + explain(err)
+		if findErr != nil {
+			detail += "\n\nCould not check whether they are still in the project either: " + findErr.Error()
+		}
+		resp.Diagnostics.AddError("Error deleting Litmus Chaos Project Member", detail)
 	}
 }
 
@@ -180,6 +216,14 @@ func (r *projectMemberResource) ImportState(ctx context.Context, req resource.Im
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("project_id"), projectID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("user_id"), userID)...)
+}
+
+// explain adds the most likely reason to the error of Litmus for a forbidden request.
+func explain(err error) string {
+	if apiErr, ok := errors.AsType[*litmus.APIError](err); ok && apiErr.StatusCode == http.StatusUnauthorized {
+		return err.Error() + ". Only owners of a project can manage its members."
+	}
+	return err.Error()
 }
 
 // find returns a member or invited user, or nil if the user certainly is neither, or the
