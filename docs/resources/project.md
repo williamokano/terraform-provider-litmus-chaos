@@ -16,6 +16,10 @@ Manages a project. Destroying it permanently deletes the project from Litmus, wh
 # Create a new project
 resource "litmus-chaos_project" "main_project" {
   name = "Main Project"
+
+  # Optional. Litmus cannot change these later.
+  description = "Where everything starts"
+  tags        = ["team-platform"]
 }
 ```
 
@@ -25,6 +29,11 @@ resource "litmus-chaos_project" "main_project" {
 ### Required
 
 - `name` (String) Name of the project. It has to be unique in the control plane.
+
+### Optional
+
+- `description` (String) Description of the project. Litmus cannot change it later, so that is an error. Without it, Terraform accepts the one the project has.
+- `tags` (Set of String) Tags of the project. Litmus cannot change them later, so that is an error. Without them, Terraform accepts the ones the project has.
 
 ### Read-Only
 
