@@ -18,6 +18,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
 	rschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -204,7 +205,7 @@ func TestAccInfrastructureImport(t *testing.T) {
 		t.Fatal(err)
 	}
 	registration, err := client.RegisterInfrastructure(t.Context(), project.ID, litmus.RegisterInfrastructureRequest{
-		Name: "test", EnvironmentID: environment.ID, Scope: litmus.InfrastructureScopeCluster, PlatformName: "Kubernetes",
+		Name: "test", EnvironmentID: environment.ID, Scope: litmus.InfrastructureScopeCluster, PlatformName: "Kubernetes", ServiceAccount: "litmus-admin",
 		SkipTLSVerify: true, NamespaceExists: true, ServiceAccountExists: true, NodeSelector: "a=true,b=",
 		Tolerations: []litmus.Toleration{{Key: "chaos", Operator: "Exists", Effect: "NoExecute", Seconds: new(60)}, {Operator: "Exists"}},
 	})
@@ -221,6 +222,7 @@ resource "litmus-chaos_infrastructure" "test" {
   skip_tls_verify = true
 
   namespace_exists       = true
+  service_account        = "litmus-admin"
   service_account_exists = true
 
   node_selector = { a = "true", b = "" }
@@ -468,21 +470,76 @@ func TestInfrastructureChangesReplace(t *testing.T) {
 		if !attribute.IsRequired() && !attribute.IsOptional() {
 			continue
 		}
-		var modifiers int
+		// The modifiers have no exported types, but they describe what they do.
+		var descriptions []string
+		add := func(modifier planmodifier.Describer) {
+			descriptions = append(descriptions, modifier.Description(t.Context()))
+		}
 		switch a := attribute.(type) {
 		case rschema.StringAttribute:
-			modifiers = len(a.PlanModifiers)
+			for _, modifier := range a.PlanModifiers {
+				add(modifier)
+			}
 		case rschema.BoolAttribute:
-			modifiers = len(a.PlanModifiers)
+			for _, modifier := range a.PlanModifiers {
+				add(modifier)
+			}
 		case rschema.SetAttribute:
-			modifiers = len(a.PlanModifiers)
+			for _, modifier := range a.PlanModifiers {
+				add(modifier)
+			}
 		case rschema.MapAttribute:
-			modifiers = len(a.PlanModifiers)
+			for _, modifier := range a.PlanModifiers {
+				add(modifier)
+			}
 		case rschema.ListNestedAttribute:
-			modifiers = len(a.PlanModifiers)
+			for _, modifier := range a.PlanModifiers {
+				add(modifier)
+			}
 		}
-		if modifiers != 1 {
-			t.Errorf("%s does not replace the infrastructure", name)
+		if got := strings.Join(descriptions, " "); !strings.Contains(got, "destroy and recreate") && !strings.HasPrefix(got, "Replaces it") {
+			t.Errorf("%s does not replace the infrastructure: %q", name, got)
+		}
+	}
+}
+
+// Manifests have accounts of their own, which may have the same name as the one of the agent.
+func TestImportServiceAccount(t *testing.T) {
+	const rest = `
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: litmus-admin
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: argo-chaos
+---
+kind: ConfigMap
+metadata:
+  name: subscriber-config
+data:
+  SKIP_SSL_VERIFY: "false"
+---
+kind: Deployment
+metadata:
+  name: subscriber
+`
+	for _, name := range []string{"litmus", "litmus-admin", "argo-chaos"} {
+		for _, exists := range []bool{true, false} {
+			manifest := rest
+			if !exists {
+				manifest = "---\nkind: ServiceAccount\nmetadata:\n  name: " + name + rest
+			}
+			model := infrastructureResourceModel{ServiceAccount: types.StringValue(name), Scope: types.StringValue("cluster")}
+			if diags := model.setSettings(t.Context(), manifest); diags.HasError() {
+				t.Fatal(diags)
+			}
+			if got := model.ServiceAccountExists.ValueBool(); got != exists {
+				t.Errorf("%s: exists = %v, want %v", name, got, exists)
+			}
 		}
 	}
 }

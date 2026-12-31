@@ -417,7 +417,7 @@ func (r *infrastructureResource) isLeftBehind(ctx context.Context, state infrast
 	diags.AddWarning(
 		"Litmus Chaos Project does not exist",
 		"There is no project with ID \""+state.ProjectID.ValueString()+"\", so its infrastructure with ID \""+state.ID.ValueString()+
-			"\" is out of reach. If its agent was installed in namespace \""+state.Namespace.ValueString()+"\" of a cluster, it is still there.",
+			"\" is out of reach. If its agent was installed in a cluster, it is still there.",
 	)
 	return true
 }
@@ -447,9 +447,10 @@ func (m *infrastructureResourceModel) setSettings(ctx context.Context, manifest 
 		} `yaml:"tolerations"`
 	}
 	var (
-		agent                                   *podSpec
-		skipTLSVerify                           string
-		createsNamespace, createsServiceAccount bool
+		agent            *podSpec
+		skipTLSVerify    string
+		createsNamespace bool
+		serviceAccounts  int
 	)
 	decoder := yaml.NewDecoder(strings.NewReader(manifest))
 	for {
@@ -471,7 +472,7 @@ func (m *infrastructureResourceModel) setSettings(ctx context.Context, manifest 
 		case "Namespace/" + m.Namespace.ValueString():
 			createsNamespace = true
 		case "ServiceAccount/" + m.ServiceAccount.ValueString():
-			createsServiceAccount = true
+			serviceAccounts++
 		case "ConfigMap/subscriber-config":
 			var config struct {
 				Data struct {
@@ -503,7 +504,11 @@ func (m *infrastructureResourceModel) setSettings(ctx context.Context, manifest 
 
 	// With the namespace scope the manifest never creates it, so there is no way to tell.
 	m.NamespaceExists = types.BoolValue(!createsNamespace && m.Scope.ValueString() == string(litmus.InfrastructureScopeCluster))
-	m.ServiceAccountExists = types.BoolValue(!createsServiceAccount)
+	// Manifests always have these two, besides the one of the agent.
+	if name := m.ServiceAccount.ValueString(); name == "litmus-admin" || name == "argo-chaos" {
+		serviceAccounts--
+	}
+	m.ServiceAccountExists = types.BoolValue(serviceAccounts == 0)
 	m.SkipTLSVerify = types.BoolValue(skipTLSVerify == "true")
 	if len(agent.NodeSelector) > 0 {
 		var d diag.Diagnostics
